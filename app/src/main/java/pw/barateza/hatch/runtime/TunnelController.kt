@@ -97,9 +97,15 @@ class TunnelController(
           val ticking = tunnel.isLive || tunnel.phase == Phase.RETRYING
           val clock = if (ticking) ticker else flowOf(System.currentTimeMillis())
           clock.map { now ->
+            val effectiveTunnel =
+              if (tunnel.phase == Phase.IDLE) {
+                tunnel.copy(localUrl = config.localUrl)
+              } else {
+                tunnel
+              }
             HatchUiState(
               config = config,
-              tunnel = tunnel.copy(localUrl = config.localUrl),
+              tunnel = effectiveTunnel,
               variant = base.variant,
               isDemo = config.demoMode,
               nowMillis = now,
@@ -269,6 +275,7 @@ class TunnelController(
         appContext,
         Intent(appContext, TunnelService::class.java)
           .setAction(TunnelService.ACTION_START)
+          .putExtra(TunnelService.EXTRA_LOCAL_PORT, config.localPort)
           .putExtra(TunnelService.EXTRA_LABEL, config.forwardLabel),
       )
     }
@@ -370,6 +377,10 @@ class TunnelController(
       appendLine("phase: ${state.tunnel.phase}")
       appendLine("attempt: ${state.tunnel.attempt}/${state.tunnel.maxAttempts}")
       appendLine("quality: ${state.tunnel.quality} · rtt=${state.tunnel.metrics.rttMs}ms · jitter=${state.tunnel.metrics.jitterMs}ms")
+      state.tunnel.metrics.lastSwitchTriggerMs?.let { triggerMs ->
+        val ready = state.tunnel.metrics.lastSwitchReadyMs?.let { "${it}ms" } ?: "pending"
+        appendLine("last switch: trigger=${triggerMs}ms · ssh_ready=$ready")
+      }
       appendLine("endpoint: ${state.config.hostEndpoint.securityLabel} as ${state.config.sshUser}")
       appendLine("forward: ${state.config.forwardLabel}")
       appendLine("network: ${state.tunnel.networkType}")
@@ -404,6 +415,7 @@ class TunnelController(
       appContext,
       Intent(appContext, TunnelService::class.java)
         .setAction(TunnelService.ACTION_START)
+        .putExtra(TunnelService.EXTRA_LOCAL_PORT, config.localPort)
         .putExtra(TunnelService.EXTRA_LABEL, config.forwardLabel),
     )
   }

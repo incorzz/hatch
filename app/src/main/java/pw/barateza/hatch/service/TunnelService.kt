@@ -12,6 +12,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.edit
 import pw.barateza.hatch.MainActivity
 import pw.barateza.hatch.R
 import pw.barateza.hatch.runtime.HatchRuntime
@@ -19,14 +20,13 @@ import pw.barateza.hatch.runtime.HatchRuntime
 /**
  * Keeps the process (and therefore the SSH tunnel) alive in the background.
  *
- * - Visible, ongoing foreground notification with a Disconnect action.
- * - `START_STICKY` + persisted "desired" flag: if Android kills the process, the service is
- *   recreated and asks the controller to bring the engine back (using the cached Access token
- *   and stored SSH key, so it usually reconnects without user interaction).
+ * - Visible, ongoing foreground notification showing the actual listening port with a Disconnect action.
+ * - `START_STICKY` + persisted "desired" flag: if Android kills the process while the user wanted
+ *   the tunnel up, the service is recreated and asks the controller to bring the engine back. If
+ *   the user previously stopped the tunnel, a sticky restart exits immediately without acquiring a
+ *   wake lock or posting a notification.
  * - A partial wake lock keeps the CPU responsive for tunnel traffic while the screen is off.
- * - `specialUse` foreground type avoids Android 15's six-hour dataSync FGS timeout.
- *
- * The engine itself lives in [HatchRuntime]; this service owns the notification and lifecycle.
+ * - `specialUse` foreground type avoids Android 15+ dataSync six-hour FGS timeouts.
  */
 class TunnelService : Service() {
   private val prefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
@@ -37,8 +37,6 @@ class TunnelService : Service() {
   override fun onCreate() {
     super.onCreate()
     val manager = getSystemService(NotificationManager::class.java)
-    // v2: the original low-importance channel landed under "Silent", which made it easy to miss.
-    // Default importance + no sound still posts quietly but in the main notification section.
     manager.deleteNotificationChannel("hatch.tunnel")
     manager.createNotificationChannel(
       NotificationChannel(CHANNEL_ID, "Tunnel", NotificationManager.IMPORTANCE_DEFAULT).apply {
@@ -52,42 +50,56 @@ class TunnelService : Service() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    if (intent?.action == ACTION_STOP) {
-      prefs.edit().putBoolean(KEY_DESIRED, false).apply()
-      HatchRuntime.peek()?.stopTunnelFromService()
-      releaseWakeLock()
-      ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-      stopSelf()
-      return START_NOT_STICKY
-    }
+    val desired = prefs.getBoolean(KEY_DESIRED, false)
+    when (decideStartAction(intent?.action, desired)) {
+      StartDecision.STOP -> {
+        if (intent?.action == ACTION_STOP) {
+          prefs.edit { putBoolean(KEY_DESIRED, false) }
+          HatchRuntime.peek()?.stopTunnelFromService()
+          ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
+        releaseWakeLock()
+        stopSelf()
+        return START_NOT_STICKY
+      }
 
-    if (intent?.action == ACTION_START) {
-      prefs.edit().putBoolean(KEY_DESIRED, true).apply()
-      intent.getStringExtra(EXTRA_LABEL)?.let { prefs.edit().putString(KEY_LABEL, it).apply() }
-    }
+      StartDecision.START_EXPLICIT -> {
+        val explicitPort =
+          intent?.getIntExtra(EXTRA_LOCAL_PORT, -1)?.takeIf { it in 1..65535 }
+        val explicitLabel = intent?.getStringExtra(EXTRA_LABEL)
+        prefs.edit {
+          putBoolean(KEY_DESIRED, true)
+          if (explicitPort != null) putInt(KEY_LOCAL_PORT, explicitPort)
+          if (explicitLabel != null) putString(KEY_LABEL, explicitLabel)
+        }
+        val port = explicitPort ?: prefs.getInt(KEY_LOCAL_PORT, DEFAULT_LOCAL_PORT)
+        val label = explicitLabel ?: prefs.getString(KEY_LABEL, "127.0.0.1:$port") ?: "127.0.0.1:$port"
+        startForegroundCompat(port, label)
+        acquireWakeLock()
+        return START_STICKY
+      }
 
-    val label = prefs.getString(KEY_LABEL, "127.0.0.1:3080") ?: "127.0.0.1:3080"
-    startForegroundCompat(label)
-    acquireWakeLock()
-
-    // A null intent means Android recreated a sticky service after killing the process.
-    // Bring the real engine back; the cached Access token + SSH key make this automatic.
-    if (intent == null && prefs.getBoolean(KEY_DESIRED, false)) {
-      HatchRuntime.peek()?.ensureTunnelRunning()
+      StartDecision.RESTART_STICKY -> {
+        val port = prefs.getInt(KEY_LOCAL_PORT, DEFAULT_LOCAL_PORT)
+        val label = prefs.getString(KEY_LABEL, "127.0.0.1:$port") ?: "127.0.0.1:$port"
+        startForegroundCompat(port, label)
+        acquireWakeLock()
+        HatchRuntime.peek()?.ensureTunnelRunning()
+        return START_STICKY
+      }
     }
-    return START_STICKY
   }
 
-  private fun startForegroundCompat(label: String) {
+  private fun startForegroundCompat(localPort: Int, label: String) {
     ServiceCompat.startForeground(
       this,
       NOTIFICATION_ID,
-      buildNotification(label),
+      buildNotification(localPort, label),
       ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
     )
   }
 
-  private fun buildNotification(label: String): Notification {
+  private fun buildNotification(localPort: Int, label: String): Notification {
     val open =
       PendingIntent.getActivity(
         this,
@@ -105,7 +117,7 @@ class TunnelService : Service() {
     return NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.drawable.ic_stat_hatch)
       .setContentTitle("Hatch · tunnel running")
-      .setContentText("Local harness at 127.0.0.1:3080")
+      .setContentText("Local forward at 127.0.0.1:$localPort")
       .setSubText(label)
       .setContentIntent(open)
       .setOngoing(true)
@@ -141,19 +153,38 @@ class TunnelService : Service() {
     super.onDestroy()
   }
 
+  internal enum class StartDecision {
+    STOP,
+    START_EXPLICIT,
+    RESTART_STICKY,
+  }
+
   companion object {
     const val ACTION_START = "pw.barateza.hatch.START"
     const val ACTION_STOP = "pw.barateza.hatch.STOP"
     const val EXTRA_LABEL = "label"
+    const val EXTRA_LOCAL_PORT = "localPort"
     private const val CHANNEL_ID = "hatch.tunnel.v2"
     private const val NOTIFICATION_ID = 41
     private const val PREFS_NAME = "hatch.service"
     private const val KEY_DESIRED = "desired"
     private const val KEY_LABEL = "label"
+    private const val KEY_LOCAL_PORT = "localPort"
+    private const val DEFAULT_LOCAL_PORT = 3080
+
+    internal fun decideStartAction(action: String?, desired: Boolean): StartDecision =
+      when {
+        action == ACTION_STOP -> StartDecision.STOP
+        action == ACTION_START -> StartDecision.START_EXPLICIT
+        action == null && desired -> StartDecision.RESTART_STICKY
+        else -> StartDecision.STOP
+      }
 
     /** Called when the user explicitly disconnects so a sticky restart won't reconnect. */
     fun markStopped(context: Context) {
-      context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_DESIRED, false).apply()
+      context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+        putBoolean(KEY_DESIRED, false)
+      }
     }
   }
 }

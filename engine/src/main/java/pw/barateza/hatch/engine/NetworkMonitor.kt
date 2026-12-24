@@ -4,49 +4,212 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** Snapshot of the active network, with a UI-friendly transport label. */
+/** Snapshot of the active default network, with identity and switch telemetry. */
 data class NetworkStatus(
   val online: Boolean,
   val label: String,
+  /** Stable OS identifier (`Network.networkHandle`), or `null` when offline / unavailable. */
+  val networkHandle: Long? = null,
+  /**
+   * Monotonic counter incremented ONLY when the default network genuinely becomes available on a
+   * new online handle (offline -> online or handle A -> handle B). Duplicate callbacks and late
+   * events from superseded networks never advance this counter.
+   */
+  val generation: Long = 0L,
+  /** `System.nanoTime()` when [generation] last advanced. */
+  val changedAtNanos: Long = 0L,
 )
 
+/** Abstraction for observing connectivity changes (implemented by [NetworkMonitor] and test doubles). */
+interface NetworkObserver {
+  val status: StateFlow<NetworkStatus>
+}
+
 /**
- * Keeps [status] in sync with the system connectivity state.
- *
- * The [ConnectivityManager.NetworkCallback] is registered for the lifetime of the engine
- * (process-scoped prototype singleton); the callback only computes a small immutable snapshot.
+ * Pure default-network state tracker separated from Android's [ConnectivityManager] so handoff
+ * edge cases (duplicate `onAvailable`, late `onLost` from an old network, Wi-Fi A -> B, offline,
+ * rapid flip-flops) can be exhaustively verified in JVM unit tests.
  */
-class NetworkMonitor(context: Context) {
+internal class DefaultNetworkTracker(
+  private val clockNanos: () -> Long = System::nanoTime,
+) {
+  private val lock = Any()
+  private var current = NetworkStatus(online = false, label = "Offline")
+
+  val snapshot: NetworkStatus
+    get() = synchronized(lock) { current }
+
+  fun seed(
+    networkHandle: Long?,
+    hasInternet: Boolean,
+    label: String,
+  ): NetworkStatus =
+    synchronized(lock) {
+      current =
+        if (networkHandle != null && hasInternet) {
+          NetworkStatus(
+            online = true,
+            label = label,
+            networkHandle = networkHandle,
+            generation = 1L,
+            changedAtNanos = clockNanos(),
+          )
+        } else {
+          NetworkStatus(online = false, label = "Offline", networkHandle = null, generation = 0L)
+        }
+      current
+    }
+
+  fun onAvailable(
+    networkHandle: Long,
+    hasInternet: Boolean,
+    label: String,
+  ): NetworkStatus =
+    synchronized(lock) {
+      if (!hasInternet) {
+        // Ignore a default network that does not advertise NET_CAPABILITY_INTERNET yet;
+        // onCapabilitiesChanged will bring it online once internet capability is present.
+        return current
+      }
+      if (current.online && current.networkHandle == networkHandle) {
+        // Duplicate notification for the same active default network: update label if refined,
+        // never advance generation or trigger a reconnect.
+        if (current.label != label) {
+          current = current.copy(label = label)
+        }
+        return current
+      }
+      current =
+        NetworkStatus(
+          online = true,
+          label = label,
+          networkHandle = networkHandle,
+          generation = current.generation + 1L,
+          changedAtNanos = clockNanos(),
+        )
+      current
+    }
+
+  fun onCapabilitiesChanged(
+    networkHandle: Long,
+    hasInternet: Boolean,
+    label: String,
+  ): NetworkStatus =
+    synchronized(lock) {
+      if (!hasInternet) {
+        // Only drop to offline if the currently tracked default network lost internet capability;
+        // ignore stale events from superseded networks.
+        if (current.online && current.networkHandle == networkHandle) {
+          current =
+            current.copy(
+              online = false,
+              label = "Offline",
+              networkHandle = null,
+            )
+        }
+        return current
+      }
+
+      if (current.online && current.networkHandle == networkHandle) {
+        if (current.label != label) {
+          current = current.copy(label = label)
+        }
+        return current
+      }
+
+      // Either recovering from offline or switching to a new default network handle.
+      current =
+        NetworkStatus(
+          online = true,
+          label = label,
+          networkHandle = networkHandle,
+          generation = current.generation + 1L,
+          changedAtNanos = clockNanos(),
+        )
+      current
+    }
+
+  fun onLost(networkHandle: Long): NetworkStatus =
+    synchronized(lock) {
+      // Ignore late onLost events from networks that have already been superseded by a newer
+      // default network (common during make-before-break Wi-Fi <-> Cellular handoffs).
+      if (current.networkHandle != networkHandle) {
+        return current
+      }
+      current =
+        current.copy(
+          online = false,
+          label = "Offline",
+          networkHandle = null,
+        )
+      current
+    }
+
+  fun onUnavailable(): NetworkStatus =
+    synchronized(lock) {
+      if (!current.online && current.networkHandle == null) {
+        return current
+      }
+      current =
+        current.copy(
+          online = false,
+          label = "Offline",
+          networkHandle = null,
+        )
+      current
+    }
+}
+
+/**
+ * Tracks the system's active default network using [ConnectivityManager.registerDefaultNetworkCallback].
+ *
+ * Unlike `registerNetworkCallback(NetworkRequest)`, the default-network callback reports only the
+ * network Android routes app traffic over, ignoring standby secondary networks. Online readiness
+ * checks `NET_CAPABILITY_INTERNET` (not `NET_CAPABILITY_VALIDATED`) so intranet / captive-less
+ * Wi-Fi networks are not falsely treated as offline.
+ */
+class NetworkMonitor(context: Context) : NetworkObserver {
 
   private val connectivityManager =
     context.applicationContext.getSystemService(ConnectivityManager::class.java)
 
-  private val mutableStatus = MutableStateFlow(readStatus())
-  val status: StateFlow<NetworkStatus> = mutableStatus.asStateFlow()
+  private val tracker = DefaultNetworkTracker()
+  private val mutableStatus = MutableStateFlow(seedInitialStatus())
+  override val status: StateFlow<NetworkStatus> = mutableStatus.asStateFlow()
 
   private var registered = false
 
   private val callback =
     object : ConnectivityManager.NetworkCallback() {
       override fun onAvailable(network: Network) {
-        mutableStatus.value = readStatus()
+        val manager = connectivityManager ?: return
+        val caps = runCatching { manager.getNetworkCapabilities(network) }.getOrNull()
+        val hasInternet = caps == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val label = caps?.let(::transportLabel) ?: "Online"
+        mutableStatus.value = tracker.onAvailable(network.networkHandle, hasInternet, label)
+      }
+
+      override fun onCapabilitiesChanged(
+        network: Network,
+        networkCapabilities: NetworkCapabilities,
+      ) {
+        val hasInternet =
+          networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val label = transportLabel(networkCapabilities)
+        mutableStatus.value =
+          tracker.onCapabilitiesChanged(network.networkHandle, hasInternet, label)
       }
 
       override fun onLost(network: Network) {
-        mutableStatus.value = readStatus()
-      }
-
-      override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-        mutableStatus.value = readStatus()
+        mutableStatus.value = tracker.onLost(network.networkHandle)
       }
 
       override fun onUnavailable() {
-        mutableStatus.value = readStatus()
+        mutableStatus.value = tracker.onUnavailable()
       }
     }
 
@@ -58,37 +221,30 @@ class NetworkMonitor(context: Context) {
     if (registered) return
     val manager = connectivityManager
     if (manager == null) {
-      mutableStatus.value = NetworkStatus(online = true, label = "unknown")
+      mutableStatus.value = NetworkStatus(online = true, label = "unknown", generation = 1L)
       return
     }
-    val request =
-      NetworkRequest.Builder()
-        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        .build()
     try {
-      manager.registerNetworkCallback(request, callback)
+      manager.registerDefaultNetworkCallback(callback)
       registered = true
     } catch (_: Exception) {
-      // Missing permission or too many callbacks: fall back to optimistic "probably online"
-      // so the tunnel engine is never blocked by monitoring being unavailable.
-      mutableStatus.value = NetworkStatus(online = true, label = "unknown")
+      // Missing permission or callback limit: fall back to optimistic online so the engine is
+      // never permanently blocked by connectivity monitoring failing.
+      mutableStatus.value = NetworkStatus(online = true, label = "unknown", generation = 1L)
     }
-    mutableStatus.value = readStatus()
   }
 
-  private fun readStatus(): NetworkStatus {
-    val manager = connectivityManager ?: return NetworkStatus(online = true, label = "unknown")
+  private fun seedInitialStatus(): NetworkStatus {
+    val manager = connectivityManager ?: return NetworkStatus(online = true, label = "unknown", generation = 1L)
     return try {
-      val network = manager.activeNetwork ?: return NetworkStatus(online = false, label = "Offline")
-      val capabilities =
-        manager.getNetworkCapabilities(network) ?: return NetworkStatus(online = false, label = "Offline")
-      if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-        NetworkStatus(online = false, label = "Offline")
-      } else {
-        NetworkStatus(online = true, label = transportLabel(capabilities))
-      }
+      val network = manager.activeNetwork
+      val capabilities = network?.let { manager.getNetworkCapabilities(it) }
+      val hasInternet =
+        capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+      val label = capabilities?.let(::transportLabel) ?: "Offline"
+      tracker.seed(network?.networkHandle, hasInternet, label)
     } catch (_: Exception) {
-      NetworkStatus(online = true, label = "unknown")
+      NetworkStatus(online = true, label = "unknown", generation = 1L)
     }
   }
 

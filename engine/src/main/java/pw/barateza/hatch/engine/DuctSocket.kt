@@ -41,7 +41,7 @@ class DuctSocket(
   private val remoteHost: String,
   private val remotePort: Int = 443,
   private val inboundFrameCapacity: Int = 64,
-) : Socket() {
+) : Socket(), TrafficCounter {
 
   private val inbound = Channel<ByteArray>(capacity = inboundFrameCapacity.coerceAtLeast(1))
   private val opened = CompletableDeferred<Unit>()
@@ -65,8 +65,8 @@ class DuctSocket(
   private var pendingFrame: ByteArray? = null
   private var pendingOffset = 0
 
-  val bytesUp: Long get() = sentBytes.get()
-  val bytesDown: Long get() = receivedBytes.get()
+  override val bytesUp: Long get() = sentBytes.get()
+  override val bytesDown: Long get() = receivedBytes.get()
 
   /** The transport-level failure that ended the socket, if any. */
   fun failureOrNull(): IOException? = closeCause

@@ -44,11 +44,11 @@
 
 ### 2.2 切网、重连与后台运行
 
-- [ ] [NetworkMonitor](../engine/src/main/java/pw/barateza/hatch/engine/NetworkMonitor.kt) 改用 [Android 默认网络回调](https://developer.android.com/develop/connectivity/network-ops/reading-network-state)（`registerDefaultNetworkCallback`），记录 `Network` 身份或 `networkHandle`。忽略备用网络上线、重复通知和旧网络迟到事件；以 `NET_CAPABILITY_INTERNET` 判定在线，不将 `NET_CAPABILITY_VALIDATED` 作为前提（避免内网/国内 Wi-Fi 误判离线），并兼顾 Tailscale VPN 下的行为。
-- [ ] 引擎在握手、已连接、退避等待三个阶段都通过**事件驱动**响应默认网络更换（不再依赖 `monitorConnection` 的 1 秒轮询），立即打断旧连接、清空 OkHttp 连接池、取消过时任务，在新网络可用后立刻尝试一次且不消耗普通失败重试次数。
-- [ ] 确保旧 JSch 会话及 `127.0.0.1:<localPort>` 本地监听完全关闭后再执行新会话的 `setPortForwardingL`，避免短暂端口释放竞态触发 `BindException` 并被 [ErrorClassifier](../engine/src/main/java/pw/barateza/hatch/engine/ErrorClassifier.kt) 误判为致命错误 `PORT_IN_USE`。
-- [ ] 补齐直连 SSH 模式下的连接活性监控与基础状态观测（当前 RTT/流量/自适应仅绑定在 Cloudflare WebSocket 的 `DuctSocket` 上），并合理收敛直连保活探测超时。
-- [ ] 保留 SSH 保活、前台服务、唤醒锁和可选的电池优化设置。更新 [TunnelService](../app/src/main/java/pw/barateza/hatch/service/TunnelService.kt) 的通知正文显示实际绑定端口；修复系统粘性重启（`intent == null`）但用户上次已主动断开（`KEY_DESIRED == false`）时仍启动前台服务和持锁的问题。
+- [x] [NetworkMonitor](../engine/src/main/java/pw/barateza/hatch/engine/NetworkMonitor.kt) 改用 [Android 默认网络回调](https://developer.android.com/develop/connectivity/network-ops/reading-network-state)（`registerDefaultNetworkCallback`），记录 `Network` 身份或 `networkHandle`。忽略备用网络上线、重复通知和旧网络迟到事件；以 `NET_CAPABILITY_INTERNET` 判定在线，不将 `NET_CAPABILITY_VALIDATED` 作为前提（避免内网/国内 Wi-Fi 误判离线），并兼顾 Tailscale VPN 下的行为。
+- [x] 引擎在握手、已连接、退避等待三个阶段都通过**事件驱动**响应默认网络更换（不再依赖 `monitorConnection` 的 1 秒轮询），立即打断旧连接、清空 OkHttp 连接池、取消过时任务，在新网络可用后立刻尝试一次且不消耗普通失败重试次数。
+- [x] 确保旧 JSch 会话及 `127.0.0.1:<localPort>` 本地监听完全关闭后再执行新会话的 `setPortForwardingL`，避免短暂端口释放竞态触发 `BindException` 并被 [ErrorClassifier](../engine/src/main/java/pw/barateza/hatch/engine/ErrorClassifier.kt) 误判为致命错误 `PORT_IN_USE`。
+- [x] 补齐直连 SSH 模式下的连接活性监控与基础状态观测（当前 RTT/流量/自适应仅绑定在 Cloudflare WebSocket 的 `DuctSocket` 上），并合理收敛直连保活探测超时。
+- [x] 保留 SSH 保活、前台服务、唤醒锁和可选的电池优化设置。更新 [TunnelService](../app/src/main/java/pw/barateza/hatch/service/TunnelService.kt) 的通知正文显示实际绑定端口；修复系统粘性重启（`intent == null`）但用户上次已主动断开（`KEY_DESIRED == false`）时仍启动前台服务和持锁的问题。
 - [ ] **性能目标**：系统报告新默认网络可用后 1 秒内发起重连。分别记录发起重连、SSH 转发就绪、网页数据恢复三个耗时，以真机实测为准。
 
 ### 2.3 内置全屏业务页与客户端界面

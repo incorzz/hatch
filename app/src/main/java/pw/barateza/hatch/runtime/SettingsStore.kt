@@ -88,7 +88,7 @@ class SettingsStore(context: Context) {
       baseDelayMs = prefs.getLong("baseDelayMs", 1_200L),
       maxDelayMs = prefs.getLong("maxDelayMs", 45_000L),
       jitter = prefs.getFloat("jitter", 0.3f),
-      keepAliveSeconds = prefs.getInt("keepAliveSeconds", 20),
+      keepAliveSeconds = prefs.getInt("keepAliveSeconds", 15),
       adaptive = prefs.getBoolean("adaptive", true),
       // The shipped app is always real. Demo mode is only reachable through debug builds.
       demoMode = false,

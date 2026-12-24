@@ -20,6 +20,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -64,12 +65,14 @@ import pw.barateza.hatch.model.TunnelState
  *           -> sshd 127.0.0.1:3080
  * ```
  */
-class RealTunnelEngine(context: Context) : TunnelEngine {
+class RealTunnelEngine(
+  context: Context,
+  private val networkMonitor: NetworkObserver = NetworkMonitor(context.applicationContext),
+) : TunnelEngine {
 
   private val appContext = context.applicationContext
   private val tokenStore = AccessTokenStore(appContext)
   private val hostKeyStore = HostKeyStore(appContext)
-  private val networkMonitor = NetworkMonitor(appContext)
 
   private val baseClient =
     OkHttpClient.Builder()
@@ -348,20 +351,43 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
 
     var attempt = 0
     var forceReauth = false
+    var isSwitchProbe = false
+    var pendingSwitchNanos: Long? = null
     val history = ConnectionHistory()
 
     while (true) {
       ensureCurrent(loopGeneration)
 
       // Offline: never consume an attempt, just wait for connectivity.
-      if (!networkMonitor.status.value.online) {
+      val initialNetwork = networkMonitor.status.value
+      if (!initialNetwork.online) {
         attempt = 0
+        isSwitchProbe = false
+        pendingSwitchNanos = null
         updateState(loopGeneration) { it.copy(attempt = 0) }
-        waitForNetwork(loopGeneration)
+        val restored = waitForNetwork(loopGeneration)
+        pendingSwitchNanos = restored.changedAtNanos.takeIf { it > 0L }
         continue
       }
 
-      attempt += 1
+      val attemptNetwork = networkMonitor.status.value
+      if (!isSwitchProbe) {
+        attempt += 1
+      }
+      val triggerMs =
+        pendingSwitchNanos?.let { ((System.nanoTime() - it) / 1_000_000L).coerceAtLeast(0L) }
+      if (triggerMs != null) {
+        updateState(loopGeneration) {
+          it.copy(metrics = it.metrics.copy(lastSwitchTriggerMs = triggerMs))
+        }
+        log(
+          loopGeneration,
+          LogLevel.INFO,
+          "Network change -> ${attemptNetwork.label}: reconnect triggered in ${triggerMs}ms" +
+            if (isSwitchProbe) " (attempt not consumed)" else "",
+        )
+      }
+
       updateState(loopGeneration) {
         it.copy(
           phase = Phase.CHECKING,
@@ -372,166 +398,226 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
         )
       }
 
-      try {
-        val token =
-          if (cfg.useCloudflareAccess) {
-            val obtained = obtainToken(loopGeneration, cfg, forceReauth)
-            forceReauth = false
-            obtained
-          } else {
-            null
-          }
-
-        updateState(loopGeneration) { it.copy(phase = Phase.CONNECTING) }
-        log(
-          loopGeneration,
-          LogLevel.INFO,
-          "Connecting (attempt $attempt${if (cfg.maxRetries > 0) "/${cfg.maxRetries}" else ", unlimited"})...",
-        )
-
-        connectAndServe(
-          connectGeneration = loopGeneration,
+      val outcome =
+        runAttemptWatchingNetwork(
+          loopGeneration = loopGeneration,
           cfg = cfg,
-          token = token,
+          forceReauth = forceReauth,
+          attempt = attempt,
+          isSwitchProbe = isSwitchProbe,
+          startingNetwork = attemptNetwork,
+          pendingSwitchNanos = pendingSwitchNanos,
           history = history,
+          onTokenObtained = { forceReauth = false },
+          onConnected = {
+            isSwitchProbe = false
+            pendingSwitchNanos = null
+          },
           onStable = {
             attempt = 0
             updateState(loopGeneration) { it.copy(attempt = 0) }
           },
         )
-        // connectAndServe always throws; this line is unreachable but keeps the compiler happy.
-        throw IOException("SSH session ended unexpectedly")
-      } catch (cancellation: CancellationException) {
-        throw cancellation
-      } catch (failure: Throwable) {
-        ensureCurrent(loopGeneration)
 
-        if (!networkMonitor.status.value.online) {
+      when (outcome) {
+        AttemptOutcome.WentOffline -> {
           attempt = 0
+          isSwitchProbe = false
+          pendingSwitchNanos = null
+          baseClient.connectionPool.evictAll()
           updateState(loopGeneration) { it.copy(attempt = 0) }
-          log(
-            loopGeneration,
-            LogLevel.WARN,
-            "Network unavailable (${detailOf(failure)}); pausing attempts until it returns",
-          )
-          waitForNetwork(loopGeneration)
+          log(loopGeneration, LogLevel.WARN, "Default network lost; waiting for connectivity (attempt not consumed)")
+          val restored = waitForNetwork(loopGeneration)
+          pendingSwitchNanos = restored.changedAtNanos.takeIf { it > 0L }
           continue
         }
 
-        when (failure) {
-          is UnknownHostKeyException -> {
-            updateState(loopGeneration) {
-              it.copy(
-                phase = Phase.NEEDS_HOST_KEY,
-                attempt = 0,
-                hostKeyChallenge = HostKeyChallenge(failure.endpoint, failure.fingerprint),
-                authUrl = null,
-                error = null,
-                retryDelayMs = null,
-                retryRemainingMs = null,
-              )
-            }
-            log(
-              loopGeneration,
-              LogLevel.WARN,
-              "Host key for ${failure.endpoint.securityLabel} is not pinned yet: ${failure.fingerprint}; waiting for user approval",
-            )
-            return
-          }
-
-          is HostKeyMismatchException -> {
-            val error =
-              TunnelError(
-                kind = ErrorKind.HOST_KEY,
-                title = "The host key changed",
-                detail =
-                  "Expected ${failure.expected}, but ${failure.endpoint.securityLabel} presented ${failure.actual}. " +
-                    "Refusing to connect. If the server was rekeyed on purpose, forget the pin in Settings.",
-                retryable = false,
-              )
-            updateState(loopGeneration) {
-              it.copy(
-                phase = Phase.ERROR,
-                error = error,
-                hostKeyChallenge = null,
-                authUrl = null,
-                retryDelayMs = null,
-                retryRemainingMs = null,
-              )
-            }
-            log(loopGeneration, LogLevel.ERROR, "Host key mismatch: ${error.detail}")
-            return
-          }
+        is AttemptOutcome.NetworkSwitched -> {
+          baseClient.connectionPool.evictAll()
+          isSwitchProbe = true
+          pendingSwitchNanos = outcome.status.changedAtNanos.takeIf { it > 0L } ?: System.nanoTime()
+          log(
+            loopGeneration,
+            LogLevel.INFO,
+            "Default network switched to ${outcome.status.label}; reconnecting immediately without consuming retry budget",
+          )
+          continue
         }
 
-        val classification = ErrorClassifier.classify(failure)
-        when (classification.action) {
-          FailureAction.NEEDS_AUTH -> {
-            tokenStore.clear(cfg.host)
-            // A rejected token is not a failed connection attempt.
-            attempt = (attempt - 1).coerceAtLeast(0)
-            forceReauth = true
-            updateState(loopGeneration) {
-              it.copy(phase = Phase.CHECKING, attempt = attempt, authUrl = null, error = null)
-            }
+        is AttemptOutcome.Failed -> {
+          val failure = outcome.throwable
+          ensureCurrent(loopGeneration)
+
+          if (!networkMonitor.status.value.online) {
+            attempt = 0
+            isSwitchProbe = false
+            pendingSwitchNanos = null
+            baseClient.connectionPool.evictAll()
+            updateState(loopGeneration) { it.copy(attempt = 0) }
             log(
               loopGeneration,
               LogLevel.WARN,
-              "Cloudflare Access rejected the token (${detailOf(failure)}); re-authenticating without consuming an attempt",
+              "Network unavailable (${detailOf(failure)}); pausing attempts until it returns",
+            )
+            val restored = waitForNetwork(loopGeneration)
+            pendingSwitchNanos = restored.changedAtNanos.takeIf { it > 0L }
+            continue
+          }
+
+          val currentNetwork = networkMonitor.status.value
+          if (isDefaultNetworkReplacement(attemptNetwork, currentNetwork)) {
+            baseClient.connectionPool.evictAll()
+            isSwitchProbe = true
+            pendingSwitchNanos = currentNetwork.changedAtNanos.takeIf { it > 0L } ?: System.nanoTime()
+            log(
+              loopGeneration,
+              LogLevel.INFO,
+              "Default network switched to ${currentNetwork.label} during attempt; reconnecting immediately",
             )
             continue
           }
 
-          FailureAction.FATAL -> {
-            val error = classification.toTunnelError(failure, retryable = false)
-            updateState(loopGeneration) {
-              it.copy(
-                phase = Phase.ERROR,
-                error = error,
-                authUrl = null,
-                retryDelayMs = null,
-                retryRemainingMs = null,
-              )
-            }
-            log(loopGeneration, LogLevel.ERROR, "${classification.title}: ${error.detail}")
-            return
-          }
+          val wasSwitchProbe = isSwitchProbe
+          isSwitchProbe = false
+          pendingSwitchNanos = null
 
-          FailureAction.RETRY -> {
-            if (cfg.maxRetries > 0 && attempt >= cfg.maxRetries) {
-              val error = classification.toTunnelError(failure, retryable = true)
+          when (failure) {
+            is UnknownHostKeyException -> {
               updateState(loopGeneration) {
                 it.copy(
-                  phase = Phase.ERROR,
-                  error = error,
+                  phase = Phase.NEEDS_HOST_KEY,
+                  attempt = 0,
+                  hostKeyChallenge = HostKeyChallenge(failure.endpoint, failure.fingerprint),
+                  authUrl = null,
+                  error = null,
                   retryDelayMs = null,
                   retryRemainingMs = null,
                 )
               }
               log(
                 loopGeneration,
-                LogLevel.ERROR,
-                "Giving up after $attempt failed attempt(s): ${classification.title}: ${error.detail}",
+                LogLevel.WARN,
+                "Host key for ${failure.endpoint.securityLabel} is not pinned yet: ${failure.fingerprint}; waiting for user approval",
               )
               return
             }
 
-            val delayMs = Backoff.delayMs(attempt, cfg.baseDelayMs, cfg.maxDelayMs, cfg.jitter)
-            log(
-              loopGeneration,
-              LogLevel.WARN,
-              "Attempt $attempt failed (${classification.kind}): ${detailOf(failure)}; retrying in ${delayMs}ms",
-            )
-            val waited = waitForRetry(
-              loopGeneration,
-              delayMs,
-              classification.toTunnelError(failure, retryable = true),
-            )
-            if (!waited) {
-              // Connectivity dropped during the backoff: this cycle no longer counts.
-              attempt = 0
-              updateState(loopGeneration) { it.copy(attempt = 0) }
-              waitForNetwork(loopGeneration)
+            is HostKeyMismatchException -> {
+              val error =
+                TunnelError(
+                  kind = ErrorKind.HOST_KEY,
+                  title = "The host key changed",
+                  detail =
+                    "Expected ${failure.expected}, but ${failure.endpoint.securityLabel} presented ${failure.actual}. " +
+                      "Refusing to connect. If the server was rekeyed on purpose, forget the pin in Settings.",
+                  retryable = false,
+                )
+              updateState(loopGeneration) {
+                it.copy(
+                  phase = Phase.ERROR,
+                  error = error,
+                  hostKeyChallenge = null,
+                  authUrl = null,
+                  retryDelayMs = null,
+                  retryRemainingMs = null,
+                )
+              }
+              log(loopGeneration, LogLevel.ERROR, "Host key mismatch: ${error.detail}")
+              return
+            }
+          }
+
+          val classification = ErrorClassifier.classify(failure)
+          when (classification.action) {
+            FailureAction.NEEDS_AUTH -> {
+              tokenStore.clear(cfg.host)
+              // A rejected token is not a failed connection attempt.
+              if (!wasSwitchProbe) {
+                attempt = (attempt - 1).coerceAtLeast(0)
+              }
+              forceReauth = true
+              updateState(loopGeneration) {
+                it.copy(phase = Phase.CHECKING, attempt = attempt, authUrl = null, error = null)
+              }
+              log(
+                loopGeneration,
+                LogLevel.WARN,
+                "Cloudflare Access rejected the token (${detailOf(failure)}); re-authenticating without consuming an attempt",
+              )
+              continue
+            }
+
+            FailureAction.FATAL -> {
+              val error = classification.toTunnelError(failure, retryable = false)
+              updateState(loopGeneration) {
+                it.copy(
+                  phase = Phase.ERROR,
+                  error = error,
+                  authUrl = null,
+                  retryDelayMs = null,
+                  retryRemainingMs = null,
+                )
+              }
+              log(loopGeneration, LogLevel.ERROR, "${classification.title}: ${error.detail}")
+              return
+            }
+
+            FailureAction.RETRY -> {
+              if (!wasSwitchProbe && cfg.maxRetries > 0 && attempt >= cfg.maxRetries) {
+                val error = classification.toTunnelError(failure, retryable = true)
+                updateState(loopGeneration) {
+                  it.copy(
+                    phase = Phase.ERROR,
+                    error = error,
+                    retryDelayMs = null,
+                    retryRemainingMs = null,
+                  )
+                }
+                log(
+                  loopGeneration,
+                  LogLevel.ERROR,
+                  "Giving up after $attempt failed attempt(s): ${classification.title}: ${error.detail}",
+                )
+                return
+              }
+
+              val backoffAttempt = attempt.coerceAtLeast(1)
+              val delayMs = Backoff.delayMs(backoffAttempt, cfg.baseDelayMs, cfg.maxDelayMs, cfg.jitter)
+              log(
+                loopGeneration,
+                LogLevel.WARN,
+                if (wasSwitchProbe) {
+                  "Post-switch attempt failed (${classification.kind}): ${detailOf(failure)}; backing off ${delayMs}ms (attempt not consumed)"
+                } else {
+                  "Attempt $attempt failed (${classification.kind}): ${detailOf(failure)}; retrying in ${delayMs}ms"
+                },
+              )
+              val waitResult =
+                waitForRetry(
+                  loopGeneration = loopGeneration,
+                  delayMs = delayMs,
+                  error = classification.toTunnelError(failure, retryable = true),
+                  startingNetwork = currentNetwork,
+                )
+              when (waitResult) {
+                RetryWaitResult.Elapsed -> Unit
+                RetryWaitResult.Offline -> {
+                  attempt = 0
+                  updateState(loopGeneration) { it.copy(attempt = 0) }
+                  val restored = waitForNetwork(loopGeneration)
+                  pendingSwitchNanos = restored.changedAtNanos.takeIf { it > 0L }
+                }
+                is RetryWaitResult.NetworkSwitched -> {
+                  baseClient.connectionPool.evictAll()
+                  isSwitchProbe = true
+                  pendingSwitchNanos = waitResult.status.changedAtNanos.takeIf { it > 0L } ?: System.nanoTime()
+                  log(
+                    loopGeneration,
+                    LogLevel.INFO,
+                    "Default network switched to ${waitResult.status.label} during backoff; trying immediately",
+                  )
+                }
+              }
             }
           }
         }
@@ -539,7 +625,93 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
     }
   }
 
-  private suspend fun waitForNetwork(loopGeneration: Int) {
+  private suspend fun runAttemptWatchingNetwork(
+    loopGeneration: Int,
+    cfg: TunnelConfig,
+    forceReauth: Boolean,
+    attempt: Int,
+    isSwitchProbe: Boolean,
+    startingNetwork: NetworkStatus,
+    pendingSwitchNanos: Long?,
+    history: ConnectionHistory,
+    onTokenObtained: () -> Unit,
+    onConnected: () -> Unit,
+    onStable: () -> Unit,
+  ): AttemptOutcome {
+    val networkEvent = CompletableDeferred<NetworkStatus>()
+    var attemptFailure: Throwable? = null
+
+    coroutineScope {
+      val attemptJob =
+        launch {
+          try {
+            val token =
+              if (cfg.useCloudflareAccess) {
+                val obtained = obtainToken(loopGeneration, cfg, forceReauth)
+                onTokenObtained()
+                obtained
+              } else {
+                null
+              }
+
+            updateState(loopGeneration) { it.copy(phase = Phase.CONNECTING) }
+            log(
+              loopGeneration,
+              LogLevel.INFO,
+              if (isSwitchProbe) {
+                "Connecting on new default network (${startingNetwork.label})..."
+              } else {
+                "Connecting (attempt $attempt${if (cfg.maxRetries > 0) "/${cfg.maxRetries}" else ", unlimited"})..."
+              },
+            )
+
+            connectAndServe(
+              connectGeneration = loopGeneration,
+              cfg = cfg,
+              token = token,
+              pendingSwitchNanos = pendingSwitchNanos,
+              history = history,
+              onConnected = onConnected,
+              onStable = onStable,
+            )
+          } catch (cancellation: CancellationException) {
+            throw cancellation
+          } catch (failure: Throwable) {
+            attemptFailure = failure
+          }
+        }
+
+      val watcherJob =
+        launch {
+          networkMonitor.status.collect { current ->
+            // Do not interrupt an interactive Cloudflare Access browser sign-in flow.
+            if (mutableState.value.phase == Phase.NEEDS_AUTH) return@collect
+            val shouldInterrupt =
+              !current.online || isDefaultNetworkReplacement(startingNetwork, current)
+            if (shouldInterrupt && networkEvent.complete(current)) {
+              abortLiveSocketAsync()
+              attemptJob.cancel(CancellationException("Default network changed"))
+            }
+          }
+        }
+
+      attemptJob.join()
+      watcherJob.cancel()
+    }
+
+    ensureCurrent(loopGeneration)
+    if (networkEvent.isCompleted) {
+      val latest = networkMonitor.status.value
+      return if (!latest.online) {
+        AttemptOutcome.WentOffline
+      } else {
+        AttemptOutcome.NetworkSwitched(latest)
+      }
+    }
+    return AttemptOutcome.Failed(attemptFailure ?: IOException("SSH session ended unexpectedly"))
+  }
+
+  private suspend fun waitForNetwork(loopGeneration: Int): NetworkStatus {
     updateState(loopGeneration) {
       it.copy(
         phase = Phase.WAITING_FOR_NETWORK,
@@ -549,26 +721,26 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
       )
     }
     log(loopGeneration, LogLevel.WARN, "Device is offline; waiting for network (attempt not consumed)")
-    networkMonitor.status.first { it.online }
+    val restored = networkMonitor.status.first { it.online }
     ensureCurrent(loopGeneration)
     log(
       loopGeneration,
       LogLevel.INFO,
-      "Network restored (${networkMonitor.status.value.label}); retrying immediately",
+      "Network restored (${restored.label}); retrying immediately",
     )
+    return restored
   }
 
   /**
-   * Waits out the exponential backoff, ticking `retryRemainingMs` every [RETRY_TICK_MS].
-   *
-   * @return `true` when the full delay elapsed, `false` when the device went offline during the
-   *     wait (the caller then pauses without consuming the attempt).
+   * Waits out exponential backoff while ticking `retryRemainingMs` every [RETRY_TICK_MS], waking
+   * immediately (0 ms polling lag) if the device goes offline or switches to a new default network.
    */
   private suspend fun waitForRetry(
     loopGeneration: Int,
     delayMs: Long,
     error: TunnelError,
-  ): Boolean {
+    startingNetwork: NetworkStatus,
+  ): RetryWaitResult {
     val total = delayMs.coerceAtLeast(0L)
     updateState(loopGeneration) {
       it.copy(
@@ -579,19 +751,48 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
       )
     }
 
-    var remaining = total
-    while (remaining > 0L) {
-      ensureCurrent(loopGeneration)
-      val step = minOf(RETRY_TICK_MS, remaining)
-      delay(step)
-      remaining -= step
-      updateState(loopGeneration) { it.copy(retryRemainingMs = remaining.coerceAtLeast(0L)) }
-      if (!networkMonitor.status.value.online) {
-        return false
-      }
+    val immediate = networkMonitor.status.value
+    if (!immediate.online) {
+      updateState(loopGeneration) { it.copy(retryDelayMs = null, retryRemainingMs = null) }
+      return RetryWaitResult.Offline
     }
+    if (isDefaultNetworkReplacement(startingNetwork, immediate)) {
+      updateState(loopGeneration) { it.copy(retryDelayMs = null, retryRemainingMs = null) }
+      return RetryWaitResult.NetworkSwitched(immediate)
+    }
+
+    val outcome = CompletableDeferred<RetryWaitResult>()
+    val result =
+      coroutineScope {
+        val watcher =
+          launch {
+            networkMonitor.status.collect { current ->
+              when {
+                !current.online -> outcome.complete(RetryWaitResult.Offline)
+                isDefaultNetworkReplacement(startingNetwork, current) ->
+                  outcome.complete(RetryWaitResult.NetworkSwitched(current))
+              }
+            }
+          }
+        val timer =
+          launch {
+            var remaining = total
+            while (remaining > 0L && !outcome.isCompleted) {
+              ensureCurrent(loopGeneration)
+              val step = minOf(RETRY_TICK_MS, remaining)
+              delay(step)
+              remaining -= step
+              updateState(loopGeneration) { it.copy(retryRemainingMs = remaining.coerceAtLeast(0L)) }
+            }
+            outcome.complete(RetryWaitResult.Elapsed)
+          }
+        val decided = outcome.await()
+        watcher.cancel()
+        timer.cancel()
+        decided
+      }
     updateState(loopGeneration) { it.copy(retryDelayMs = null, retryRemainingMs = null) }
-    return true
+    return result
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -678,7 +879,9 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
     connectGeneration: Int,
     cfg: TunnelConfig,
     token: String?,
+    pendingSwitchNanos: Long?,
     history: ConnectionHistory,
+    onConnected: () -> Unit,
     onStable: () -> Unit,
   ): Nothing {
     val connectTimeoutMs = currentConnectTimeoutMs()
@@ -706,7 +909,7 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
       liveSocket = socket
       ensureCurrent(connectGeneration)
 
-      val transportMs = (System.nanoTime() - transportStartedNanos) / 1_000_000L
+      val transportMs = ((System.nanoTime() - transportStartedNanos) / 1_000_000L).coerceAtLeast(1L)
       log(
         connectGeneration,
         LogLevel.INFO,
@@ -717,6 +920,7 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
         },
       )
 
+      val socketFactory = PreconnectedSocketFactory(requireNotNull(socket))
       val jsch = JSch()
       var privateKeyBytes: ByteArray? = null
       var passphraseBytes: ByteArray? = null
@@ -759,7 +963,7 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
           passwordBytes = cfg.password.toByteArray(Charsets.UTF_8)
           newSession.setPassword(passwordBytes)
         }
-        newSession.setSocketFactory(PreconnectedSocketFactory(requireNotNull(socket)))
+        newSession.setSocketFactory(socketFactory)
 
         // Setting this before connect makes JSch start its reader with the keepalive timeout;
         // the spec-mandated call after connect re-asserts/updates it below.
@@ -794,22 +998,14 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
       newSession.setServerAliveInterval(currentKeepAliveMs())
       newSession.setServerAliveCountMax(SERVER_ALIVE_COUNT_MAX)
 
-      val boundPort =
-        newSession.setPortForwardingL(
-          "127.0.0.1",
-          cfg.localPort,
-          HostEndpoint.normalizeHost(cfg.remoteHost),
-          cfg.remotePort,
-        )
-      if (boundPort != cfg.localPort) {
-        throw LocalPortException(
-          "Local forward bound to $boundPort instead of the requested fixed port ${cfg.localPort}",
-        )
-      }
+      val boundPort = bindLocalForwardWithRetry(connectGeneration, newSession, cfg)
 
       connectedAtNanos = System.nanoTime()
       val connectedAtMillis = System.currentTimeMillis()
       liveConnectedAtNanos = connectedAtNanos
+      val switchReadyMs =
+        pendingSwitchNanos?.let { ((connectedAtNanos - it) / 1_000_000L).coerceAtLeast(0L) }
+      onConnected()
 
       if (history.everConnected) {
         updateState(connectGeneration) {
@@ -818,18 +1014,25 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
       }
       history.everConnected = true
 
+      val initialRttMs = if (duct == null) transportMs else mutableState.value.metrics.rttMs
       updateState(connectGeneration) { state ->
         state.copy(
           phase = Phase.CONNECTED,
           connectedAtMillis = connectedAtMillis,
+          localUrl = "http://127.0.0.1:$boundPort",
           authUrl = null,
           error = null,
           retryDelayMs = null,
           retryRemainingMs = null,
-          metrics = state.metrics.copy(keepaliveMisses = 0),
+          metrics =
+            state.metrics.copy(
+              rttMs = initialRttMs,
+              keepaliveMisses = 0,
+              lastSwitchReadyMs = switchReadyMs ?: state.metrics.lastSwitchReadyMs,
+            ),
           quality =
             QualityMapping.compute(
-              state.metrics.rttMs,
+              initialRttMs,
               state.metrics.jitterMs,
               0,
               networkMonitor.status.value.online,
@@ -839,14 +1042,17 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
       log(
         connectGeneration,
         LogLevel.INFO,
-        "Tunnel live: local 127.0.0.1:${cfg.localPort} -> ${cfg.remoteHost}:${cfg.remotePort} (bound $boundPort)",
+        "Tunnel live: local 127.0.0.1:${cfg.localPort} -> ${cfg.remoteHost}:${cfg.remotePort} (bound $boundPort)" +
+          (switchReadyMs?.let { " · ready ${it}ms after network change" } ?: ""),
       )
 
       monitorConnection(
         monitorGeneration = connectGeneration,
         cfg = cfg,
         session = newSession,
+        socket = requireNotNull(socket),
         duct = duct,
+        traffic = socketFactory,
         connectedAtNanos = connectedAtNanos,
         onStable = onStable,
       )
@@ -865,10 +1071,52 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
     }
   }
 
+  private suspend fun bindLocalForwardWithRetry(
+    connectGeneration: Int,
+    session: Session,
+    cfg: TunnelConfig,
+  ): Int {
+    val remoteHost = HostEndpoint.normalizeHost(cfg.remoteHost)
+    var lastError: Throwable? = null
+    for (attemptIndex in 0..LOCAL_BIND_RETRY_DELAYS_MS.size) {
+      ensureCurrent(connectGeneration)
+      try {
+        val boundPort =
+          session.setPortForwardingL(
+            "127.0.0.1",
+            cfg.localPort,
+            remoteHost,
+            cfg.remotePort,
+          )
+        if (boundPort != cfg.localPort) {
+          throw LocalPortException(
+            "Local forward bound to $boundPort instead of the requested fixed port ${cfg.localPort}",
+          )
+        }
+        return boundPort
+      } catch (failure: Throwable) {
+        val isPortInUse = ErrorClassifier.classify(failure).kind == ErrorKind.PORT_IN_USE
+        if (!isPortInUse || attemptIndex >= LOCAL_BIND_RETRY_DELAYS_MS.size) {
+          throw failure
+        }
+        lastError = failure
+        val delayMs = LOCAL_BIND_RETRY_DELAYS_MS[attemptIndex]
+        log(
+          connectGeneration,
+          LogLevel.WARN,
+          "Local port ${cfg.localPort} still releasing; retrying bind in ${delayMs}ms",
+        )
+        delay(delayMs)
+      }
+    }
+    throw lastError ?: LocalPortException("Unable to bind local port ${cfg.localPort}")
+  }
+
   private fun openDirectSocket(endpoint: HostEndpoint, timeoutMs: Long): Socket {
     val socket = Socket()
     try {
       socket.tcpNoDelay = true
+      socket.keepAlive = true
       socket.connect(InetSocketAddress(endpoint.connectHost, endpoint.port), timeoutMs.toInt())
       socket.soTimeout = timeoutMs.toInt()
       return socket
@@ -886,13 +1134,15 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
     monitorGeneration: Int,
     cfg: TunnelConfig,
     session: Session,
+    socket: Socket,
     duct: DuctSocket?,
+    traffic: TrafficCounter,
     connectedAtNanos: Long,
     onStable: () -> Unit,
   ) {
     var lastTickNanos = System.nanoTime()
-    var lastUp = duct?.bytesUp ?: 0L
-    var lastDown = duct?.bytesDown ?: 0L
+    var lastUp = traffic.bytesUp
+    var lastDown = traffic.bytesDown
 
     val initialMetrics = mutableState.value.metrics
     var rttMs = initialMetrics.rttMs
@@ -913,13 +1163,15 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
         throw IOException("SSH session closed by the server")
       }
       duct?.failureOrNull()?.let { throw it }
-      if (duct?.isClosed == true) {
-        throw IOException("WebSocket transport closed")
+      if (duct?.isClosed == true || socket.isClosed) {
+        throw IOException(
+          if (duct != null) "WebSocket transport closed" else "Direct TCP transport closed",
+        )
       }
 
       val nowNanos = System.nanoTime()
-      val up = duct?.bytesUp ?: lastUp
-      val down = duct?.bytesDown ?: lastDown
+      val up = traffic.bytesUp
+      val down = traffic.bytesDown
       val elapsedMs = ((nowNanos - lastTickNanos) / 1_000_000L).coerceAtLeast(1L)
       val upBps = ((up - lastUp).coerceAtLeast(0L) * 1000L) / elapsedMs
       val downBps = ((down - lastDown).coerceAtLeast(0L) * 1000L) / elapsedMs
@@ -1118,6 +1370,19 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
   // Lifecycle plumbing
   // ---------------------------------------------------------------------------------------------
 
+  private fun abortLiveSocketAsync() {
+    val socket = liveSocket ?: return
+    cleanupScope.launch {
+      runCatching {
+        if (socket is DuctSocket) {
+          socket.shutdownNow()
+        } else {
+          socket.close()
+        }
+      }
+    }
+  }
+
   private fun closeResourcesAsync(session: Session?, socket: Socket?): Job =
     cleanupScope.launch {
       runCatching { session?.disconnect() }
@@ -1177,7 +1442,19 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
     var everConnected: Boolean = false
   }
 
-  private companion object {
+  private sealed interface AttemptOutcome {
+    data object WentOffline : AttemptOutcome
+    data class NetworkSwitched(val status: NetworkStatus) : AttemptOutcome
+    data class Failed(val throwable: Throwable) : AttemptOutcome
+  }
+
+  private sealed interface RetryWaitResult {
+    data object Elapsed : RetryWaitResult
+    data object Offline : RetryWaitResult
+    data class NetworkSwitched(val status: NetworkStatus) : RetryWaitResult
+  }
+
+  internal companion object {
     const val TAG = "HatchTunnelEngine"
     const val MAX_LOG_LINES = 120
 
@@ -1195,5 +1472,18 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
     const val DEGRADED_CONNECT_TIMEOUT_MS = 25_000L
     const val DEGRADED_KEEPALIVE_SECONDS = 10
     const val CLEANUP_JOIN_TIMEOUT_MS = 10_000L
+    val LOCAL_BIND_RETRY_DELAYS_MS = longArrayOf(50L, 100L, 200L)
+
+    fun isDefaultNetworkReplacement(
+      previous: NetworkStatus,
+      current: NetworkStatus,
+    ): Boolean {
+      if (!current.online) return false
+      if (current.generation != previous.generation) return true
+      if (previous.networkHandle != null && current.networkHandle != null) {
+        return current.networkHandle != previous.networkHandle
+      }
+      return false
+    }
   }
 }

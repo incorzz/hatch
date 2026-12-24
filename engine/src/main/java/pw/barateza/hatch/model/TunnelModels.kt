@@ -82,6 +82,10 @@ data class TunnelMetrics(
   val reconnects: Int = 0,
   val throughputUpBps: Long = 0L,
   val throughputDownBps: Long = 0L,
+  /** Milliseconds from OS default-network switch event to reconnect attempt launch. */
+  val lastSwitchTriggerMs: Long? = null,
+  /** Milliseconds from OS default-network switch event to SSH local forward ready. */
+  val lastSwitchReadyMs: Long? = null,
 )
 
 data class LogLine(
@@ -159,7 +163,7 @@ data class TunnelConfig(
   val baseDelayMs: Long = 1_200L,
   val maxDelayMs: Long = 45_000L,
   val jitter: Float = 0.30f,
-  val keepAliveSeconds: Int = 20,
+  val keepAliveSeconds: Int = 15,
   val adaptive: Boolean = true,
   val demoMode: Boolean = false,
 ) {
