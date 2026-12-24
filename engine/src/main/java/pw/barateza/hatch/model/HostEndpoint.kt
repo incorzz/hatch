@@ -50,5 +50,49 @@ data class HostEndpoint(
     fun isIpv6Literal(bareHost: String): Boolean = bareHost.count { it == ':' } >= 2
 
     fun hasUnexpectedPortSuffix(bareHost: String): Boolean = bareHost.count { it == ':' } == 1
+
+    /**
+     * Validates a bare host string for SSH connection / host-key pinning.
+     * Rejects blank hosts, whitespace, slashes, stray brackets, and unexpected `host:port` suffixes.
+     */
+    fun isValidConnectHost(raw: String): Boolean {
+      val host = normalizeHost(raw)
+      return host.isNotBlank() &&
+        host.none(Char::isWhitespace) &&
+        '/' !in host &&
+        '[' !in host &&
+        ']' !in host &&
+        !hasUnexpectedPortSuffix(host)
+    }
+
+    /**
+     * Parses a canonical [storageKey] (`ssh:<host>:<port>` or `ssh:[<ipv6>]:<port>`) back into a
+     * [HostEndpoint]. Returns `null` for any malformed or non-canonical key.
+     */
+    fun parseStorageKey(storageKey: String): HostEndpoint? {
+      if (!storageKey.startsWith("ssh:")) return null
+      val body = storageKey.removePrefix("ssh:")
+      val parsed =
+        if (body.startsWith("[")) {
+          val closeIdx = body.indexOf("]:")
+          if (closeIdx <= 1) return null
+          val rawHost = body.substring(1, closeIdx)
+          val portStr = body.substring(closeIdx + 2)
+          val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+          val normalized = normalizeHost(rawHost)
+          if (!isIpv6Literal(normalized) || !isValidConnectHost(normalized)) return null
+          HostEndpoint(normalized, port)
+        } else {
+          val colonIdx = body.lastIndexOf(':')
+          if (colonIdx <= 0) return null
+          val rawHost = body.substring(0, colonIdx)
+          val portStr = body.substring(colonIdx + 1)
+          val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+          val normalized = normalizeHost(rawHost)
+          if (isIpv6Literal(normalized) || !isValidConnectHost(normalized)) return null
+          HostEndpoint(normalized, port)
+        }
+      return parsed.takeIf { it.storageKey == storageKey }
+    }
   }
 }

@@ -424,7 +424,7 @@ fun ProfileEditorScreen(
         Section("全局安全与快捷方式")
         KeepAliveRow(
           title = "共享设备登录密钥与安全设置",
-          subtitle = "管理所有配置共用的 ECDSA 签名公钥、后台锁定时长及后台保活权限。",
+          subtitle = "管理共享 ECDSA 签名公钥、配置加密导入导出、后台锁定时长及后台保活权限。",
           action = "管理",
           onAction = onOpenGlobalSecurity,
           actionDescription = "打开全局安全与密钥设置",
@@ -570,6 +570,8 @@ fun GlobalSecurityScreen(
   onGenerateDeviceKey: () -> Unit,
   onCopyDevicePublicKey: () -> Unit,
   onUpdateSecuritySettings: (lockTimeoutSeconds: Int, invalidateOnBiometricEnrollment: Boolean) -> Unit,
+  onExportBackup: () -> Unit = {},
+  onImportBackup: () -> Unit = {},
   onStartDebugAuthTest: (() -> Unit)? = null,
   onClose: () -> Unit,
   modifier: Modifier = Modifier,
@@ -720,6 +722,29 @@ fun GlobalSecurityScreen(
             actionDescription = "启动本地认证测试服务",
           )
         }
+
+        Section("配置备份与恢复")
+        KeepAliveRow(
+          title = "导出加密备份",
+          subtitle = "使用自定义密码（AES-256-GCM）打包导出所有配置、SSH 凭据、已信任主机指纹与全局锁定设置。",
+          action = "导出",
+          onAction = onExportBackup,
+          actionDescription = "导出加密配置备份文件",
+        )
+        KeepAliveRow(
+          title = "导入加密备份",
+          subtitle = "选择 .hatchbackup 备份文件解密预览，可选择合并追加或覆盖替换当前配置。",
+          action = "导入",
+          onAction = onImportBackup,
+          actionDescription = "导入加密配置备份文件",
+        )
+        Text(
+          "硬件 ECDSA 业务签名密钥无法随备份导出；恢复到新设备后需重新生成并将公钥登记到服务器。",
+          color = SignalKit.muted,
+          fontFamily = SignalKit.sans,
+          fontSize = 10.5.sp,
+          lineHeight = 15.sp,
+        )
 
         Section("后台运行")
         KeepAliveRow(

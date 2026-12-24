@@ -48,6 +48,8 @@ class SettingsStore(context: Context) {
 
   fun listConnectionProfiles(): List<TunnelProfile> = profiles.listConnectionProfiles()
 
+  fun listFullProfiles(): List<TunnelProfile> = profiles.listFullProfiles()
+
   fun connectionProfile(profileId: String): TunnelProfile? = profiles.connectionProfile(profileId)
 
   fun fullProfile(profileId: String): TunnelProfile? = profiles.fullProfile(profileId)
@@ -59,6 +61,16 @@ class SettingsStore(context: Context) {
   fun createDraftProfile(): TunnelProfile = profiles.createDraftProfile()
 
   fun saveProfile(profile: TunnelProfile): SaveProfileResult = profiles.saveProfile(profile)
+
+  fun appendProfiles(
+    incoming: List<TunnelProfile>,
+    preferredActiveProfileId: String? = null,
+  ): List<TunnelProfile> = profiles.appendProfiles(incoming, preferredActiveProfileId)
+
+  fun replaceAllProfiles(
+    incoming: List<TunnelProfile>,
+    activeProfileId: String?,
+  ): List<String> = profiles.replaceAllProfiles(incoming, activeProfileId)
 
   fun deleteProfile(profileId: String): String? = profiles.deleteProfile(profileId)
 

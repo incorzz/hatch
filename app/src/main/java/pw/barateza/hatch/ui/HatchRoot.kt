@@ -47,6 +47,8 @@ import pw.barateza.hatch.model.Phase
 import pw.barateza.hatch.model.TunnelConfig
 import pw.barateza.hatch.model.TunnelProfile
 import pw.barateza.hatch.model.TunnelState
+import pw.barateza.hatch.runtime.BackupModalState
+import pw.barateza.hatch.runtime.ConfigBackupCrypto
 import pw.barateza.hatch.runtime.HatchRuntime
 import pw.barateza.hatch.runtime.SettingsModalState
 import pw.barateza.hatch.runtime.TunnelController
@@ -57,6 +59,7 @@ import pw.barateza.hatch.ui.auth.LockScreen
 import pw.barateza.hatch.ui.common.rememberReduceMotion
 import pw.barateza.hatch.ui.identity.SignalIdentity
 import pw.barateza.hatch.ui.prototype.PrototypeOverrides
+import pw.barateza.hatch.ui.security.ConfigBackupModalHost
 import pw.barateza.hatch.ui.security.HostKeyDialog
 import pw.barateza.hatch.ui.settings.GlobalSecurityScreen
 import pw.barateza.hatch.ui.settings.ProfileEditorScreen
@@ -79,6 +82,7 @@ fun HatchRoot(
   val activeSession by controller.activeSession.collectAsStateWithLifecycle()
   val summaries by controller.profileSummaries.collectAsStateWithLifecycle()
   val settingsModal by controller.settingsModal.collectAsStateWithLifecycle()
+  val backupModal by controller.backupModal.collectAsStateWithLifecycle()
   val switcherOpen by controller.switcherOpen.collectAsStateWithLifecycle()
   val deviceKeyInfo by controller.deviceKeyInfo.collectAsStateWithLifecycle()
   val lockTimeoutSeconds by controller.lockTimeoutSeconds.collectAsStateWithLifecycle()
@@ -86,6 +90,14 @@ fun HatchRoot(
   val debugAuthSession by controller.debugAuthSession.collectAsStateWithLifecycle()
 
   val settingsOpen = settingsModal != SettingsModalState.Closed
+  val backupModalOpen = backupModal != BackupModalState.Closed
+  val backupModalBusy =
+    when (val m = backupModal) {
+      is BackupModalState.ExportPassphrase -> m.busy
+      is BackupModalState.ImportPassphrase -> m.busy
+      is BackupModalState.ImportPreview -> m.busy
+      BackupModalState.Closed -> false
+    }
   val activeCount = remember(summaries) { summaries.count { it.isTunnelActive } }
 
   val businessPolicy =
@@ -155,6 +167,7 @@ fun HatchRoot(
     activeSession?.tunnel?.hostKeyChallenge,
     settingsOpen,
     switcherOpen,
+    backupModalOpen,
     debugAuthSession,
   ) {
     val session = activeSession
@@ -166,6 +179,7 @@ fun HatchRoot(
         session.auth.phase == AuthPhase.LOCKED &&
         !settingsOpen &&
         !switcherOpen &&
+        !backupModalOpen &&
         session.tunnel.hostKeyChallenge == null &&
         fragmentActivity != null
     ) {
@@ -179,6 +193,7 @@ fun HatchRoot(
     debugAuthSession?.autoPromptPending,
     debugAuthSession?.auth?.phase,
     settingsOpen,
+    backupModalOpen,
   ) {
     val debug = debugAuthSession
     if (
@@ -187,6 +202,7 @@ fun HatchRoot(
         debug.autoPromptPending &&
         debug.auth.phase == AuthPhase.LOCKED &&
         !settingsOpen &&
+        !backupModalOpen &&
         fragmentActivity != null
     ) {
       controller.authenticateDebugSession(fragmentActivity)
@@ -197,6 +213,9 @@ fun HatchRoot(
   val settingsFocus = remember { FocusRequester() }
 
   BackHandler(enabled = settingsOpen) { controller.closeSettings() }
+  BackHandler(enabled = backupModalOpen) {
+    if (!backupModalBusy) controller.closeBackupModal()
+  }
 
   LaunchedEffect(settingsOpen) {
     if (settingsOpen) {
@@ -219,13 +238,36 @@ fun HatchRoot(
     activity.window.statusBarColor = android.graphics.Color.TRANSPARENT
     activity.window.navigationBarDividerColor = android.graphics.Color.TRANSPARENT
 
-    // Protect all sensitive surfaces (settings, switcher, and live business WebViews).
-    val requireSecure = settingsOpen || switcherOpen || showBusinessPage || showDebugBusinessPage
+    // Protect all sensitive surfaces (settings, switcher, backup modals, and live business WebViews).
+    val requireSecure =
+      settingsOpen || switcherOpen || backupModalOpen || showBusinessPage || showDebugBusinessPage
     if (requireSecure) {
       activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     } else {
       activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
+  }
+
+  val exportBackupLauncher =
+    rememberLauncherForActivityResult(
+      ActivityResultContracts.CreateDocument(ConfigBackupCrypto.MIME_TYPE),
+    ) { uri ->
+      controller.finishBackupExportToUri(uri)
+    }
+  val importBackupLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      controller.beginBackupImportFromUri(uri)
+    }
+  val launchImportPicker: () -> Unit = {
+    runCatching { importBackupLauncher.launch(arrayOf("*/*")) }
+      .onFailure { Toast.makeText(context, "无法打开系统文件选择器", Toast.LENGTH_LONG).show() }
+  }
+  val launchExportSaver: (String) -> Unit = { suggestedName ->
+    runCatching { exportBackupLauncher.launch(suggestedName) }
+      .onFailure {
+        controller.finishBackupExportToUri(null)
+        Toast.makeText(context, "无法打开系统保存对话框", Toast.LENGTH_LONG).show()
+      }
   }
 
   val notificationPermissionLauncher =
@@ -382,6 +424,8 @@ fun HatchRoot(
           onPinShortcut = pinShortcutAction,
           onDeleteProfile = { id -> controller.deleteProfile(id) },
           onNewProfile = controller::openNewProfileEditor,
+          onExportBackup = controller::openBackupExport,
+          onImportBackup = launchImportPicker,
           onOpenGlobalSecurity = controller::openGlobalSecuritySettings,
           onDisconnectAll = {
             controller.closeSwitcher()
@@ -430,6 +474,8 @@ fun HatchRoot(
               onGenerateDeviceKey = controller::generateOrRegenerateDeviceKey,
               onCopyDevicePublicKey = controller::copyDevicePublicKey,
               onUpdateSecuritySettings = controller::updateSecuritySettings,
+              onExportBackup = controller::openBackupExport,
+              onImportBackup = launchImportPicker,
               onStartDebugAuthTest =
                 fragmentActivity?.let { activity ->
                   { controller.startDebugAuthTestSession(activity) }
@@ -441,6 +487,17 @@ fun HatchRoot(
           SettingsModalState.Closed -> Unit
         }
       }
+
+      ConfigBackupModalHost(
+        state = backupModal,
+        onPrepareExport = { passphrase ->
+          controller.prepareBackupExport(passphrase, onReadyToSave = launchExportSaver)
+        },
+        onUnlockImport = controller::unlockBackupImport,
+        onSelectImportMode = controller::selectBackupImportMode,
+        onConfirmImport = controller::confirmBackupImport,
+        onDismiss = controller::closeBackupModal,
+      )
 
       activeSession?.let { session ->
         session.tunnel.hostKeyChallenge?.let { challenge ->

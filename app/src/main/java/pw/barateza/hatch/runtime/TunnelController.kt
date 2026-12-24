@@ -4,10 +4,13 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
 import androidx.fragment.app.FragmentActivity
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -108,6 +111,36 @@ sealed interface SettingsModalState {
   data object GlobalSecurity : SettingsModalState
 }
 
+/** Encrypted configuration backup / restore modal routing in MainActivity (always secret-free). */
+sealed interface BackupModalState {
+  data object Closed : BackupModalState
+
+  data class ExportPassphrase(
+    val profileCount: Int,
+    val hostKeyCount: Int,
+    val busy: Boolean = false,
+    val errorMessage: String? = null,
+  ) : BackupModalState
+
+  data class ImportPassphrase(
+    val fileName: String,
+    val envelopeVersion: Int,
+    val busy: Boolean = false,
+    val errorMessage: String? = null,
+  ) : BackupModalState
+
+  data class ImportPreview(
+    val fileName: String,
+    val exportedAtMillis: Long,
+    val appVersion: String,
+    val selectedMode: BackupImportMode,
+    val summary: BackupImportPlanSummary,
+    val hasExistingProfiles: Boolean,
+    val busy: Boolean = false,
+    val errorMessage: String? = null,
+  ) : BackupModalState
+}
+
 /** Debug-only loopback auth test session kept strictly separate from saved user profiles. */
 data class DebugAuthSessionState(
   val originUrl: String,
@@ -166,6 +199,7 @@ class TunnelController(
   private val _activeProfileId = MutableStateFlow<String?>(null)
   private val _variant = MutableStateFlow(settings.variant)
   private val _settingsModal = MutableStateFlow<SettingsModalState>(SettingsModalState.Closed)
+  private val _backupModal = MutableStateFlow<BackupModalState>(BackupModalState.Closed)
   private val _switcherOpen = MutableStateFlow(false)
   private val _demoConfig = MutableStateFlow<TunnelConfig?>(null)
   private val _deviceKeyInfo = MutableStateFlow<DeviceAuthKeyInfo?>(deviceKeys.currentKeyInfo())
@@ -179,6 +213,12 @@ class TunnelController(
   private var mainColdStartHandled = false
   private var backgroundedAtMillis: Long? = null
   private var settingsLoadJob: Job? = null
+  private var backupJob: Job? = null
+  private var pendingExportBytes: ByteArray? = null
+  private var pendingExportProfileCount: Int = 0
+  private var pendingImportEnvelopeBytes: ByteArray? = null
+  private var pendingImportPayload: ConfigBackupPayload? = null
+  private var pendingImportPlan: BackupImportPlan? = null
   private var lastPublishedServiceNotices: List<ActiveTunnelNotice>? = null
 
   private val ticker =
@@ -192,6 +232,7 @@ class TunnelController(
   val profiles: StateFlow<List<TunnelProfile>> = _profiles.asStateFlow()
   val activeProfileId: StateFlow<String?> = _activeProfileId.asStateFlow()
   val settingsModal: StateFlow<SettingsModalState> = _settingsModal.asStateFlow()
+  val backupModal: StateFlow<BackupModalState> = _backupModal.asStateFlow()
   val switcherOpen: StateFlow<Boolean> = _switcherOpen.asStateFlow()
   val deviceKeyInfo: StateFlow<DeviceAuthKeyInfo?> = _deviceKeyInfo.asStateFlow()
   val lockTimeoutSeconds: StateFlow<Int> = _lockTimeoutSeconds.asStateFlow()
@@ -695,6 +736,517 @@ class TunnelController(
   fun setVariant(variant: Variant) {
     settings.variant = variant
     _variant.value = variant
+  }
+
+  // --------------------------------------------------- encrypted backup/restore ---
+
+  fun openBackupExport() {
+    _switcherOpen.value = false
+    val profileCount = _profiles.value.size
+    val hostKeyCount = hostKeys.allPins().size
+    if (profileCount == 0 && hostKeyCount == 0) {
+      Toast.makeText(appContext, "暂无可导出的配置，请先新建连接配置", Toast.LENGTH_SHORT).show()
+      return
+    }
+    clearPendingBackupBuffers()
+    _backupModal.value =
+      BackupModalState.ExportPassphrase(
+        profileCount = profileCount,
+        hostKeyCount = hostKeyCount,
+      )
+  }
+
+  fun closeBackupModal() {
+    backupJob?.cancel()
+    backupJob = null
+    clearBackupModalState()
+  }
+
+  private fun clearBackupModalState() {
+    clearPendingBackupBuffers()
+    _backupModal.value = BackupModalState.Closed
+  }
+
+  /**
+   * Encrypts the full configuration snapshot off the main thread and invokes [onReadyToSave] with
+   * the suggested `.hatchbackup` filename so the Activity can open the system save picker while
+   * only AES-256-GCM ciphertext remains in memory.
+   */
+  fun prepareBackupExport(
+    passphrase: CharArray,
+    onReadyToSave: (suggestedFileName: String) -> Unit,
+  ) {
+    val current = _backupModal.value as? BackupModalState.ExportPassphrase ?: run {
+      passphrase.fill('\u0000')
+      return
+    }
+    if (backupJob?.isActive == true) {
+      passphrase.fill('\u0000')
+      return
+    }
+    if (passphrase.size < ConfigBackupCrypto.MIN_PASSPHRASE_LENGTH) {
+      passphrase.fill('\u0000')
+      _backupModal.value =
+        current.copy(
+          errorMessage = "备份密码至少需要 ${ConfigBackupCrypto.MIN_PASSPHRASE_LENGTH} 位字符。",
+        )
+      return
+    }
+
+    val secretCopy = passphrase.copyOf()
+    passphrase.fill('\u0000')
+    _backupModal.value = current.copy(busy = true, errorMessage = null)
+
+    backupJob =
+      scope.launch {
+        try {
+          val (encryptedBytes, exportedCount) =
+            withContext(Dispatchers.Default) {
+              try {
+                val fullProfiles = settings.listFullProfiles()
+                val activeId = settings.activeProfileId()
+                val pins = hostKeys.allPins()
+                val payload =
+                  ConfigBackupPlanner.buildPayload(
+                    profiles = fullProfiles,
+                    activeProfileId = activeId,
+                    hostKeys = pins,
+                    globalSettings =
+                      BackupGlobalSettings(
+                        lockTimeoutSeconds = settings.lockTimeoutSeconds,
+                        invalidateOnBiometricEnrollment = settings.invalidateOnBiometricEnrollment,
+                      ),
+                    appVersion = BuildConfig.VERSION_NAME,
+                  )
+                val encrypted = ConfigBackupCrypto.encrypt(payload, secretCopy)
+                encrypted to fullProfiles.size
+              } finally {
+                secretCopy.fill('\u0000')
+              }
+            }
+          pendingExportBytes?.fill(0)
+          pendingExportBytes = encryptedBytes
+          pendingExportProfileCount = exportedCount
+          val latest = _backupModal.value as? BackupModalState.ExportPassphrase
+          if (latest != null) {
+            _backupModal.value = latest.copy(busy = false, errorMessage = null)
+          }
+          onReadyToSave(ConfigBackupCrypto.suggestedFileName())
+        } catch (cancellation: CancellationException) {
+          secretCopy.fill('\u0000')
+          throw cancellation
+        } catch (t: Throwable) {
+          secretCopy.fill('\u0000')
+          val latest = _backupModal.value as? BackupModalState.ExportPassphrase
+          if (latest != null) {
+            _backupModal.value =
+              latest.copy(
+                busy = false,
+                errorMessage = "加密备份失败：${t.message ?: t::class.java.simpleName}",
+              )
+          }
+        }
+      }
+  }
+
+  fun finishBackupExportToUri(uri: Uri?) {
+    val bytes = pendingExportBytes
+    val count = pendingExportProfileCount
+    pendingExportBytes = null
+    pendingExportProfileCount = 0
+
+    if (uri == null || bytes == null) {
+      bytes?.fill(0)
+      val latest = _backupModal.value as? BackupModalState.ExportPassphrase
+      if (latest != null) {
+        _backupModal.value = latest.copy(busy = false)
+      }
+      return
+    }
+
+    val current = _backupModal.value as? BackupModalState.ExportPassphrase
+    if (current != null) {
+      _backupModal.value = current.copy(busy = true, errorMessage = null)
+    }
+
+    backupJob =
+      scope.launch {
+        try {
+          withContext(Dispatchers.IO) {
+            try {
+              writeExportBytes(uri, bytes)
+            } finally {
+              bytes.fill(0)
+            }
+          }
+          backupJob = null
+          clearBackupModalState()
+          Toast.makeText(
+            appContext,
+            "已导出加密备份（$count 个配置）",
+            Toast.LENGTH_SHORT,
+          ).show()
+        } catch (cancellation: CancellationException) {
+          bytes.fill(0)
+          throw cancellation
+        } catch (t: Throwable) {
+          bytes.fill(0)
+          val latest = _backupModal.value as? BackupModalState.ExportPassphrase
+          if (latest != null) {
+            _backupModal.value =
+              latest.copy(
+                busy = false,
+                errorMessage = "保存备份文件失败：${t.message ?: t::class.java.simpleName}",
+              )
+          } else {
+            Toast.makeText(
+              appContext,
+              "保存备份文件失败：${t.message ?: t::class.java.simpleName}",
+              Toast.LENGTH_LONG,
+            ).show()
+          }
+        }
+      }
+  }
+
+  fun beginBackupImportFromUri(uri: Uri?) {
+    if (uri == null) return
+    _switcherOpen.value = false
+    backupJob?.cancel()
+
+    backupJob =
+      scope.launch {
+        try {
+          val (fileName, rawBytes, info) =
+            withContext(Dispatchers.IO) {
+              val name = queryDisplayName(uri)
+              val bytes = readCappedBytes(uri, ConfigBackupCrypto.MAX_BACKUP_BYTES)
+              val inspected = ConfigBackupCrypto.inspectEnvelope(bytes)
+              Triple(name, bytes, inspected)
+            }
+          clearPendingBackupBuffers()
+          pendingImportEnvelopeBytes = rawBytes
+          _backupModal.value =
+            BackupModalState.ImportPassphrase(
+              fileName = fileName,
+              envelopeVersion = info.version,
+            )
+        } catch (cancellation: CancellationException) {
+          throw cancellation
+        } catch (e: BackupFormatException) {
+          Toast.makeText(appContext, e.message, Toast.LENGTH_LONG).show()
+        } catch (t: Throwable) {
+          Toast.makeText(
+            appContext,
+            "读取备份文件失败：${t.message ?: t::class.java.simpleName}",
+            Toast.LENGTH_LONG,
+          ).show()
+        }
+      }
+  }
+
+  fun unlockBackupImport(passphrase: CharArray) {
+    val current = _backupModal.value as? BackupModalState.ImportPassphrase ?: run {
+      passphrase.fill('\u0000')
+      return
+    }
+    if (backupJob?.isActive == true) {
+      passphrase.fill('\u0000')
+      return
+    }
+    val rawBytes = pendingImportEnvelopeBytes ?: run {
+      passphrase.fill('\u0000')
+      closeBackupModal()
+      return
+    }
+    if (passphrase.isEmpty()) {
+      _backupModal.value = current.copy(errorMessage = "请输入备份密码。")
+      return
+    }
+
+    val secretCopy = passphrase.copyOf()
+    passphrase.fill('\u0000')
+    _backupModal.value = current.copy(busy = true, errorMessage = null)
+
+    backupJob =
+      scope.launch {
+        try {
+          val payload =
+            withContext(Dispatchers.Default) {
+              try {
+                ConfigBackupCrypto.decrypt(rawBytes, secretCopy)
+              } finally {
+                secretCopy.fill('\u0000')
+              }
+            }
+          pendingImportEnvelopeBytes?.fill(0)
+          pendingImportEnvelopeBytes = null
+          pendingImportPayload = payload
+
+          val existingProfiles = _profiles.value
+          val hasExisting = existingProfiles.isNotEmpty()
+          val defaultMode = if (hasExisting) BackupImportMode.MERGE else BackupImportMode.REPLACE
+          val plan =
+            ConfigBackupPlanner.planImport(
+              payload = payload,
+              existingProfiles = existingProfiles,
+              existingHostKeys = hostKeys.allPins(),
+              mode = defaultMode,
+            )
+          pendingImportPlan = plan
+          _backupModal.value =
+            BackupModalState.ImportPreview(
+              fileName = current.fileName,
+              exportedAtMillis = payload.exportedAtMillis,
+              appVersion = payload.appVersion,
+              selectedMode = defaultMode,
+              summary = plan.toSummary(),
+              hasExistingProfiles = hasExisting,
+            )
+        } catch (cancellation: CancellationException) {
+          secretCopy.fill('\u0000')
+          throw cancellation
+        } catch (e: BackupFormatException) {
+          secretCopy.fill('\u0000')
+          val latest = _backupModal.value as? BackupModalState.ImportPassphrase
+          if (latest != null) {
+            _backupModal.value = latest.copy(busy = false, errorMessage = e.message)
+          }
+        } catch (t: Throwable) {
+          secretCopy.fill('\u0000')
+          val latest = _backupModal.value as? BackupModalState.ImportPassphrase
+          if (latest != null) {
+            _backupModal.value =
+              latest.copy(
+                busy = false,
+                errorMessage = "解密失败：${t.message ?: t::class.java.simpleName}",
+              )
+          }
+        }
+      }
+  }
+
+  fun selectBackupImportMode(mode: BackupImportMode) {
+    val current = _backupModal.value as? BackupModalState.ImportPreview ?: return
+    if (current.busy || current.selectedMode == mode) return
+    val payload = pendingImportPayload ?: return
+    val plan =
+      ConfigBackupPlanner.planImport(
+        payload = payload,
+        existingProfiles = _profiles.value,
+        existingHostKeys = hostKeys.allPins(),
+        mode = mode,
+      )
+    pendingImportPlan = plan
+    _backupModal.value =
+      current.copy(
+        selectedMode = mode,
+        summary = plan.toSummary(),
+        errorMessage = null,
+      )
+  }
+
+  fun confirmBackupImport() {
+    val current = _backupModal.value as? BackupModalState.ImportPreview ?: return
+    if (backupJob?.isActive == true) return
+    val payload = pendingImportPayload ?: run {
+      closeBackupModal()
+      return
+    }
+    _backupModal.value = current.copy(busy = true, errorMessage = null)
+
+    backupJob =
+      scope.launch {
+        try {
+          val plan =
+            ConfigBackupPlanner.planImport(
+              payload = payload,
+              existingProfiles = _profiles.value,
+              existingHostKeys = hostKeys.allPins(),
+              mode = current.selectedMode,
+            )
+          val plannedProfiles = plan.entries.map { it.profile }
+
+          when (plan.mode) {
+            BackupImportMode.REPLACE -> {
+              disconnectAll()
+              val (previousIds, reloaded, nextActiveId) =
+                withContext(Dispatchers.IO) {
+                  val oldIds = settings.replaceAllProfiles(plannedProfiles, plan.nextActiveProfileId)
+                  hostKeys.forgetAll()
+                  for ((endpoint, fp) in plan.hostKeysToApply) {
+                    hostKeys.pin(endpoint, fp)
+                  }
+                  if (plan.willApplyGlobalSettings) {
+                    settings.lockTimeoutSeconds = plan.globalSettings.lockTimeoutSeconds
+                    settings.invalidateOnBiometricEnrollment =
+                      plan.globalSettings.invalidateOnBiometricEnrollment
+                  }
+                  Triple(oldIds, settings.listConnectionProfiles(), settings.activeProfileId())
+                }
+
+              val newIds = reloaded.mapTo(hashSetOf()) { it.id }
+              for (slot in slots.values) {
+                slot.collectorJob?.cancel()
+                slot.engine.dispose()
+              }
+              slots.clear()
+              webViewPool?.destroyAll()
+              for (oldId in previousIds) {
+                WebViewProfiles.deleteProfile(WebViewProfiles.profileNameFor(oldId))
+                if (oldId !in newIds) {
+                  shortcutSync.onProfileDeleted(oldId)
+                }
+              }
+              for (profile in reloaded) {
+                if (profile.id in previousIds) {
+                  shortcutSync.onProfileUpdated(profile)
+                }
+              }
+
+              if (plan.willApplyGlobalSettings) {
+                _lockTimeoutSeconds.value = settings.lockTimeoutSeconds
+                _invalidateOnBiometricEnrollment.value = settings.invalidateOnBiometricEnrollment
+              }
+              _demoConfig.value = null
+              _profiles.value = reloaded
+              _activeProfileId.value = nextActiveId
+              for (profile in reloaded) {
+                ensureSlot(profile.id)
+              }
+              _slotsRevision.value += 1L
+              if (_settingsModal.value is SettingsModalState.EditProfile) {
+                _settingsModal.value = SettingsModalState.Closed
+              }
+            }
+
+            BackupImportMode.MERGE -> {
+              val (reloaded, nextActiveId) =
+                withContext(Dispatchers.IO) {
+                  settings.appendProfiles(plannedProfiles, plan.nextActiveProfileId)
+                  for ((endpoint, fp) in plan.hostKeysToApply) {
+                    hostKeys.pin(endpoint, fp)
+                  }
+                  if (plan.willApplyGlobalSettings) {
+                    settings.lockTimeoutSeconds = plan.globalSettings.lockTimeoutSeconds
+                    settings.invalidateOnBiometricEnrollment =
+                      plan.globalSettings.invalidateOnBiometricEnrollment
+                  }
+                  settings.listConnectionProfiles() to settings.activeProfileId()
+                }
+
+              if (plan.willApplyGlobalSettings) {
+                _lockTimeoutSeconds.value = settings.lockTimeoutSeconds
+                _invalidateOnBiometricEnrollment.value = settings.invalidateOnBiometricEnrollment
+                val timeoutMs = settings.lockTimeoutSeconds * 1_000L
+                for (slot in slots.values) {
+                  slot.runtime.update { it.copy(auth = it.auth.copy(lockTimeoutMs = timeoutMs)) }
+                }
+              }
+              _demoConfig.value = null
+              _profiles.value = reloaded
+              _activeProfileId.value = nextActiveId
+              for (profile in reloaded) {
+                ensureSlot(profile.id)
+              }
+              _slotsRevision.value += 1L
+            }
+          }
+
+          syncForegroundService(force = false)
+          backupJob = null
+          clearBackupModalState()
+
+          val toastText =
+            buildString {
+              append(if (plan.mode == BackupImportMode.REPLACE) "已恢复 " else "已导入 ")
+              append("${plan.entries.size} 个配置")
+              if (plan.hostKeysToApply.isNotEmpty()) {
+                append("、${plan.hostKeysToApply.size} 条主机指纹")
+              }
+              if (plan.reassignedPortCount > 0) {
+                append("（${plan.reassignedPortCount} 个端口已自动重分配）")
+              }
+              if (plan.conflictingHostKeys.isNotEmpty()) {
+                append("；${plan.conflictingHostKeys.size} 条冲突指纹已保留本机记录")
+              }
+            }
+          Toast.makeText(appContext, toastText, Toast.LENGTH_LONG).show()
+        } catch (cancellation: CancellationException) {
+          throw cancellation
+        } catch (t: Throwable) {
+          val latest = _backupModal.value as? BackupModalState.ImportPreview
+          if (latest != null) {
+            _backupModal.value =
+              latest.copy(
+                busy = false,
+                errorMessage = "导入失败：${t.message ?: t::class.java.simpleName}",
+              )
+          }
+        }
+      }
+  }
+
+  private fun clearPendingBackupBuffers() {
+    pendingExportBytes?.fill(0)
+    pendingExportBytes = null
+    pendingExportProfileCount = 0
+    pendingImportEnvelopeBytes?.fill(0)
+    pendingImportEnvelopeBytes = null
+    pendingImportPayload = null
+    pendingImportPlan = null
+  }
+
+  private fun readCappedBytes(uri: Uri, maxBytes: Int): ByteArray {
+    val stream =
+      appContext.contentResolver.openInputStream(uri)
+        ?: throw BackupFormatException(BackupErrorKind.INVALID_FORMAT, "无法打开所选备份文件。")
+    stream.use { input ->
+      val buffer = ByteArray(8192)
+      val output = ByteArrayOutputStream()
+      var total = 0
+      while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > maxBytes) {
+          throw BackupFormatException(
+            BackupErrorKind.FILE_TOO_LARGE,
+            "所选文件过大，不是有效的 Hatch 备份文件。",
+          )
+        }
+        output.write(buffer, 0, read)
+      }
+      return output.toByteArray()
+    }
+  }
+
+  private fun writeExportBytes(uri: Uri, bytes: ByteArray) {
+    val stream =
+      runCatching { appContext.contentResolver.openOutputStream(uri, "wt") }.getOrNull()
+        ?: appContext.contentResolver.openOutputStream(uri)
+        ?: error("无法打开保存路径")
+    stream.use { output ->
+      output.write(bytes)
+      output.flush()
+    }
+  }
+
+  private fun queryDisplayName(uri: Uri): String {
+    val queried =
+      runCatching {
+        appContext.contentResolver.query(
+          uri,
+          arrayOf(OpenableColumns.DISPLAY_NAME),
+          null,
+          null,
+          null,
+        )?.use { cursor ->
+          val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+        }
+      }.getOrNull()
+    return queried?.trim()?.takeIf { it.isNotEmpty() } ?: "备份文件"
   }
 
   // ---------------------------------------------------------- tunnel actions ---

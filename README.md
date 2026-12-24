@@ -42,6 +42,10 @@ runtime changes after 0.3.0 are listed under [0.4.0](CHANGELOG.md#040--2026-10-2
 - Pins the SSH host key on first use and refuses to continue when it changes.
 - Encrypts SSH keys, passwords and an optional harness token URL with an Android
   Keystore AES-GCM key.
+- Exports and imports all saved profiles, SSH credentials, pinned host-key fingerprints, and global
+  lock settings as a passphrase-encrypted `.hatchbackup` file (`PBKDF2WithHmacSHA256` +
+  `AES-256-GCM`), with an import preview offering Merge (auto-reassigning conflicting local ports)
+  or Replace. The hardware-backed ECDSA device signing key remains non-exportable.
 
 ## Requirements
 

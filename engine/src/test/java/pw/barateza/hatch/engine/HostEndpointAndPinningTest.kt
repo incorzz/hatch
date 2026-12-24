@@ -33,6 +33,15 @@ class HostEndpointAndPinningTest {
     override fun forgetAll() {
       map.clear()
     }
+
+    override fun allPins(): Map<HostEndpoint, String> {
+      val result = linkedMapOf<HostEndpoint, String>()
+      for ((key, value) in map) {
+        val ep = HostEndpoint.parseStorageKey(key) ?: continue
+        result[ep] = value
+      }
+      return result
+    }
   }
 
   @Test
@@ -176,5 +185,49 @@ class HostEndpointAndPinningTest {
     val fingerprint = HostKeyFingerprint.of(keyPair.publicKeyBlob)
     assertTrue(fingerprint.startsWith("SHA256:"))
     assertEquals("SHA256:".length + 43, fingerprint.length)
+    assertTrue(HostKeyFingerprint.isValid(fingerprint))
+  }
+
+  @Test
+  fun parseStorageKeyRoundTripsCanonicalEndpointsAndRejectsMalformedKeys() {
+    val samples =
+      listOf(
+        HostEndpoint.direct("ssh.example.com", 22),
+        HostEndpoint.direct("192.0.2.10", 2222),
+        HostEndpoint.direct("2001:db8::1", 22),
+        HostEndpoint.direct("[2001:DB8::1]", 2222),
+      )
+    for (ep in samples) {
+      assertEquals(ep, HostEndpoint.parseStorageKey(ep.storageKey))
+    }
+
+    val invalidKeys =
+      listOf(
+        "",
+        "ssh.example.com:22",
+        "ssh:SSH.Example.com:22",
+        "ssh:ssh.example.com:0",
+        "ssh:ssh.example.com:65536",
+        "ssh:ssh.example.com:022",
+        "ssh:2001:db8::1:22",
+        "ssh:[ssh.example.com]:22",
+        "ssh:[2001:db8::1]:abc",
+        "ssh:bad host:22",
+        "ssh:host/path:22",
+      )
+    for (bad in invalidKeys) {
+      assertNull("Expected null for malformed storage key: $bad", HostEndpoint.parseStorageKey(bad))
+    }
+  }
+
+  @Test
+  fun hostKeyFingerprintValidatorRejectsMalformedStrings() {
+    val valid = HostKeyFingerprint.of(byteArrayOf(1, 2, 3, 4))
+    assertTrue(HostKeyFingerprint.isValid(valid))
+    assertFalse(HostKeyFingerprint.isValid(""))
+    assertFalse(HostKeyFingerprint.isValid("MD5:aa:bb:cc"))
+    assertFalse(HostKeyFingerprint.isValid("$valid="))
+    assertFalse(HostKeyFingerprint.isValid("SHA256:short"))
+    assertFalse(HostKeyFingerprint.isValid("SHA256:${"!".repeat(43)}"))
   }
 }

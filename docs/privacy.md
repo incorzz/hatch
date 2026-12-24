@@ -21,6 +21,13 @@ Cloud backup and device-to-device transfer are disabled (`allowBackup=false` and
 exclusions in `data_extraction_rules.xml`). Copied diagnostics pass through `DiagnosticsRedactor`
 to scrub keys, tokens, challenges, signatures, and cookies.
 
+User-initiated configuration backups (`.hatchbackup`) are saved only to a destination chosen via
+Android's Storage Access Framework and are always encrypted with a user-supplied passphrase
+(`PBKDF2WithHmacSHA256` + `AES-256-GCM`). Backups include saved tunnel profiles, SSH credentials,
+pinned SSH host-key fingerprints, and global lock settings; they never include the non-exportable
+Android Keystore ECDSA device signing key, WebView cookies, or session data. Hatch never stores or
+transmits backup passphrases.
+
 ## Network connections
 
 Hatch connects only to the endpoint you configure:

@@ -12,6 +12,9 @@ interface HostKeyPinStore {
   fun forget(endpoint: HostEndpoint)
 
   fun forgetAll()
+
+  /** Returns all valid persisted `(endpoint -> fingerprint)` pins in deterministic key order. */
+  fun allPins(): Map<HostEndpoint, String> = emptyMap()
 }
 
 /**
@@ -41,6 +44,17 @@ class HostKeyStore(context: Context) : HostKeyPinStore {
 
   override fun forgetAll() {
     preferences.edit().clear().apply()
+  }
+
+  override fun allPins(): Map<HostEndpoint, String> {
+    val result = linkedMapOf<HostEndpoint, String>()
+    for ((key, rawValue) in preferences.all.toSortedMap()) {
+      val fingerprint = rawValue as? String ?: continue
+      if (!HostKeyFingerprint.isValid(fingerprint)) continue
+      val endpoint = HostEndpoint.parseStorageKey(key) ?: continue
+      result[endpoint] = fingerprint
+    }
+    return result
   }
 
   private companion object {

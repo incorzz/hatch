@@ -267,16 +267,16 @@ class ProfileRepository(
   fun fullProfile(profileId: String): TunnelProfile? =
     synchronized(lock) {
       val record = readDocument().profiles.firstOrNull { it.id == profileId } ?: return null
-      val base = record.toBaseProfile()
-      base.copy(
-        config =
-          base.config.copy(
-            harnessUrl = secrets.get(ProfileSecretKeys.harnessUrl(profileId)) ?: "",
-            privateKey = secrets.get(ProfileSecretKeys.privateKey(profileId)) ?: "",
-            keyPassphrase = secrets.get(ProfileSecretKeys.keyPassphrase(profileId)) ?: "",
-            password = secrets.get(ProfileSecretKeys.password(profileId)) ?: "",
-          ),
-      )
+      hydrateAllSecrets(record.toBaseProfile())
+    }
+
+  /**
+   * Loads all profiles with all stored secrets hydrated. Used exclusively for creating an
+   * encrypted user-initiated configuration backup off the main thread.
+   */
+  fun listFullProfiles(): List<TunnelProfile> =
+    synchronized(lock) {
+      readDocument().profiles.map { record -> hydrateAllSecrets(record.toBaseProfile()) }
     }
 
   fun activeProfileId(): String? =
@@ -397,6 +397,111 @@ class ProfileRepository(
       writeDocument(doc.copy(activeProfileId = nextActive, profiles = remaining))
       nextActive
     }
+
+  /**
+   * Appends [incoming] profiles onto the existing saved set, enforcing globally unique profile IDs
+   * and `localPort`s. All imported profiles are persisted with `userDisconnected = true`.
+   */
+  fun appendProfiles(
+    incoming: List<TunnelProfile>,
+    preferredActiveProfileId: String? = null,
+  ): List<TunnelProfile> =
+    synchronized(lock) {
+      if (incoming.isEmpty()) return emptyList()
+      val doc = readDocument()
+      val existingIds = doc.profiles.mapTo(linkedSetOf()) { it.id }
+      val existingPorts = doc.profiles.mapTo(linkedSetOf()) { it.localPort }
+
+      val sanitized =
+        incoming.map { raw ->
+          val cleanId = raw.id.trim().ifEmpty { idGenerator() }
+          require(cleanId !in existingIds) { "Duplicate profile ID during append: $cleanId" }
+          require(raw.config.localPort !in existingPorts) {
+            "Duplicate local port during append: ${raw.config.localPort}"
+          }
+          existingIds.add(cleanId)
+          existingPorts.add(raw.config.localPort)
+          raw.copy(
+            id = cleanId,
+            name = raw.name.trim(),
+            config = raw.config.copy(demoMode = false),
+            userDisconnected = true,
+          )
+        }
+
+      for (profile in sanitized) {
+        writeSecrets(profile.id, profile.config)
+      }
+      val updatedRecords = doc.profiles + sanitized.map(ProfileStorageRecord::from)
+      val nextActive =
+        doc.activeProfileId?.takeIf { id -> updatedRecords.any { it.id == id } }
+          ?: preferredActiveProfileId?.takeIf { id -> updatedRecords.any { it.id == id } }
+          ?: updatedRecords.firstOrNull()?.id
+      writeDocument(doc.copy(activeProfileId = nextActive, profiles = updatedRecords))
+      sanitized
+    }
+
+  /**
+   * Atomically replaces all saved profiles with [incoming], removes secrets for any superseded
+   * profile IDs, and returns the list of previously saved profile IDs so callers can tear down
+   * stale sessions and shortcuts.
+   */
+  fun replaceAllProfiles(
+    incoming: List<TunnelProfile>,
+    activeProfileId: String?,
+  ): List<String> =
+    synchronized(lock) {
+      val doc = readDocument()
+      val previousIds = doc.profiles.map { it.id }
+      val seenIds = linkedSetOf<String>()
+      val seenPorts = linkedSetOf<Int>()
+
+      val sanitized =
+        incoming.map { raw ->
+          val cleanId = raw.id.trim().ifEmpty { idGenerator() }
+          require(seenIds.add(cleanId)) { "Duplicate profile ID during replace: $cleanId" }
+          require(seenPorts.add(raw.config.localPort)) {
+            "Duplicate local port during replace: ${raw.config.localPort}"
+          }
+          raw.copy(
+            id = cleanId,
+            name = raw.name.trim(),
+            config = raw.config.copy(demoMode = false),
+            userDisconnected = true,
+          )
+        }
+
+      for (profile in sanitized) {
+        writeSecrets(profile.id, profile.config)
+      }
+      val newIds = sanitized.mapTo(hashSetOf()) { it.id }
+      for (oldId in previousIds) {
+        if (oldId !in newIds) {
+          clearSecrets(oldId)
+        }
+      }
+
+      val nextActive =
+        activeProfileId?.takeIf { it in newIds } ?: sanitized.firstOrNull()?.id
+      writeDocument(
+        ProfileStorageDocument(
+          activeProfileId = nextActive,
+          profiles = sanitized.map(ProfileStorageRecord::from),
+        ),
+      )
+      previousIds
+    }
+
+  private fun hydrateAllSecrets(base: TunnelProfile): TunnelProfile =
+    base.copy(
+      config =
+        base.config.copy(
+          harnessUrl = secrets.get(ProfileSecretKeys.harnessUrl(base.id)) ?: "",
+          privateKey = secrets.get(ProfileSecretKeys.privateKey(base.id)) ?: "",
+          keyPassphrase = secrets.get(ProfileSecretKeys.keyPassphrase(base.id)) ?: "",
+          password = secrets.get(ProfileSecretKeys.password(base.id)) ?: "",
+        ),
+    )
 
   private fun attachConnectionSecrets(base: TunnelProfile): TunnelProfile {
     val harnessUrl = secrets.get(ProfileSecretKeys.harnessUrl(base.id)) ?: ""

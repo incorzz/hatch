@@ -22,6 +22,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Shield
@@ -72,6 +74,8 @@ fun WorkspaceSwitcherSheet(
   onPinShortcut: (TunnelProfile) -> Unit,
   onDeleteProfile: (String) -> Unit,
   onNewProfile: () -> Unit,
+  onExportBackup: () -> Unit,
+  onImportBackup: () -> Unit,
   onOpenGlobalSecurity: () -> Unit,
   onDisconnectAll: () -> Unit,
   onDismiss: () -> Unit,
@@ -194,6 +198,27 @@ fun WorkspaceSwitcherSheet(
           fontFamily = SignalKit.sans,
           fontWeight = FontWeight.SemiBold,
           fontSize = 13.5.sp,
+        )
+      }
+
+      Spacer(Modifier.height(10.dp))
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        SheetSecondaryButton(
+          label = "导出备份",
+          icon = Icons.Rounded.FileUpload,
+          color = if (summaries.isEmpty()) SignalKit.muted else SignalKit.body,
+          onClick = onExportBackup,
+          modifier = Modifier.weight(1f),
+        )
+        SheetSecondaryButton(
+          label = "导入备份",
+          icon = Icons.Rounded.FileDownload,
+          color = if (summaries.isEmpty()) SignalKit.accent else SignalKit.body,
+          onClick = onImportBackup,
+          modifier = Modifier.weight(1f),
         )
       }
 
