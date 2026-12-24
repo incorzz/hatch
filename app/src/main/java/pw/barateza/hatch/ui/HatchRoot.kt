@@ -19,6 +19,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -35,14 +36,20 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import pw.barateza.hatch.BuildConfig
+import pw.barateza.hatch.auth.AuthPhase
 import pw.barateza.hatch.engine.CloudflareAccess
 import pw.barateza.hatch.model.Phase
 import pw.barateza.hatch.runtime.TunnelController
 import pw.barateza.hatch.theme.HatchPalette
 import pw.barateza.hatch.theme.HatchTheme
 import pw.barateza.hatch.ui.auth.AuthActivity
+import pw.barateza.hatch.ui.auth.LockScreen
 import pw.barateza.hatch.ui.common.rememberReduceMotion
 import pw.barateza.hatch.ui.identity.SignalIdentity
 import pw.barateza.hatch.ui.prototype.PrototypeOverrides
@@ -67,9 +74,67 @@ fun HatchRoot(
   val businessVisible by controller.businessVisible.collectAsStateWithLifecycle()
   val businessOrigin by controller.businessOrigin.collectAsStateWithLifecycle()
   val sessionEpoch by controller.sessionEpoch.collectAsStateWithLifecycle()
+  val authState by controller.authState.collectAsStateWithLifecycle()
+  val autoPromptPending by controller.autoPromptPending.collectAsStateWithLifecycle()
+  val lockTimeoutSeconds by controller.lockTimeoutSeconds.collectAsStateWithLifecycle()
+  val invalidateOnEnroll by controller.invalidateOnBiometricEnrollment.collectAsStateWithLifecycle()
   val businessPolicy = remember(businessOrigin) { businessOrigin?.let(BusinessOriginPolicy::fromBoundLocalUrl) }
-  val showBusinessPage = businessVisible && businessPolicy != null
+  val showBusinessPage = authState.isUnlocked && businessVisible && businessPolicy != null
+  val showLockScreen =
+    !ui.isDemo &&
+      authState.phase != AuthPhase.IDLE &&
+      authState.phase != AuthPhase.UNLOCKED &&
+      ui.tunnel.hostKeyChallenge == null &&
+      ui.tailscalePrompt == null
   val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val fragmentActivity = context as? FragmentActivity
+  var isResumed by remember { mutableStateOf(false) }
+
+  // Cold-start auto-connect (only when user did not explicitly disconnect and config + key are ready).
+  LaunchedEffect(Unit) {
+    if (!ui.isDemo) {
+      controller.onAppColdStart()
+    }
+  }
+
+  // Track foreground/background transitions for background timeout locking and foreground-only biometrics.
+  DisposableEffect(lifecycleOwner, controller) {
+    val observer = LifecycleEventObserver { _, event ->
+      when (event) {
+        Lifecycle.Event.ON_START -> controller.onAppForegrounded()
+        Lifecycle.Event.ON_RESUME -> isResumed = true
+        Lifecycle.Event.ON_PAUSE -> isResumed = false
+        Lifecycle.Event.ON_STOP -> controller.onAppBackgrounded()
+        else -> Unit
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+
+  // Only trigger BiometricPrompt in the foreground once the tunnel is ready or unlock is requested.
+  LaunchedEffect(
+    isResumed,
+    autoPromptPending,
+    authState.phase,
+    ui.tunnel.phase,
+    settingsOpen,
+    ui.tunnel.hostKeyChallenge,
+    ui.tailscalePrompt,
+  ) {
+    if (
+      isResumed &&
+        autoPromptPending &&
+        authState.phase == AuthPhase.LOCKED &&
+        !settingsOpen &&
+        ui.tunnel.hostKeyChallenge == null &&
+        ui.tailscalePrompt == null &&
+        fragmentActivity != null
+    ) {
+      controller.authenticateInForeground(fragmentActivity)
+    }
+  }
 
   val reduceMotion = rememberReduceMotion()
   val settingsFocus = remember { FocusRequester() }
@@ -174,10 +239,16 @@ fun HatchRoot(
         modifier =
           Modifier
             .fillMaxSize()
-            .then(if (settingsOpen || showBusinessPage) Modifier.clearAndSetSemantics {} else Modifier),
+            .then(
+              if (settingsOpen || showBusinessPage || showLockScreen) {
+                Modifier.clearAndSetSemantics {}
+              } else {
+                Modifier
+              },
+            ),
       )
 
-      if (businessVisible && businessPolicy != null) {
+      if (authState.isUnlocked && businessVisible && businessPolicy != null) {
         BusinessWebViewScreen(
           policy = businessPolicy,
           sessionEpoch = sessionEpoch,
@@ -189,6 +260,21 @@ fun HatchRoot(
           onLogout = controller::logout,
           onSessionExpired = controller::onBusinessSessionExpired,
           onWebRecoveryNotified = controller::onWebRecoveryNotified,
+          modifier =
+            Modifier
+              .fillMaxSize()
+              .then(if (settingsOpen) Modifier.clearAndSetSemantics {} else Modifier),
+        )
+      }
+
+      if (showLockScreen) {
+        LockScreen(
+          config = ui.config,
+          tunnel = ui.tunnel,
+          auth = authState,
+          onUnlock = { fragmentActivity?.let(controller::requestUnlock) },
+          onOpenSettings = controller::openSettingsInternal,
+          onDisconnect = controller::disconnect,
           modifier =
             Modifier
               .fillMaxSize()
@@ -215,6 +301,16 @@ fun HatchRoot(
           config = ui.config,
           hostKeyLookup = controller::hostKeyFingerprint,
           onForgetHostKey = controller::forgetHostKey,
+          deviceKeyInfo = authState.keyInfo,
+          lockTimeoutSeconds = lockTimeoutSeconds,
+          invalidateOnBiometricEnrollment = invalidateOnEnroll,
+          onGenerateDeviceKey = controller::generateOrRegenerateDeviceKey,
+          onCopyDevicePublicKey = controller::copyDevicePublicKey,
+          onUpdateSecuritySettings = controller::updateSecuritySettings,
+          onStartDebugAuthTest =
+            fragmentActivity?.let { activity ->
+              { controller.startDebugAuthTestSession(activity) }
+            },
           onSave = { updated ->
             controller.updateConfig(updated)
             controller.closeSettings()

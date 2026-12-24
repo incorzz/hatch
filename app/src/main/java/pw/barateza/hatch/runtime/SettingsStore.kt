@@ -98,6 +98,21 @@ class SettingsStore(context: Context) {
     get() = runCatching { Variant.valueOf(prefs.getString("variant", Variant.TACTILE.name)!!) }.getOrDefault(Variant.TACTILE)
     set(value) = prefs.edit { putString("variant", value.name) }
 
+  /** True when the user explicitly disconnected or logged out (suppresses cold-start auto-connect). */
+  var userDisconnected: Boolean
+    get() = prefs.getBoolean("userDisconnected", true)
+    set(value) = prefs.edit { putBoolean("userDisconnected", value) }
+
+  /** Seconds in background before Hatch covers business content and requires fresh biometrics. */
+  var lockTimeoutSeconds: Int
+    get() = prefs.getInt("lockTimeoutSeconds", 120).coerceIn(30, 1800)
+    set(value) = prefs.edit { putInt("lockTimeoutSeconds", value.coerceIn(30, 1800)) }
+
+  /** Whether enrolling new Android biometrics automatically invalidates the Keystore login key. */
+  var invalidateOnBiometricEnrollment: Boolean
+    get() = prefs.getBoolean("invalidateOnBiometricEnrollment", true)
+    set(value) = prefs.edit { putBoolean("invalidateOnBiometricEnrollment", value) }
+
   private companion object {
     const val KEY_PRIVATE_KEY = "privateKey"
     const val KEY_PASSPHRASE = "keyPassphrase"

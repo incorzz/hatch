@@ -35,6 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -47,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -72,6 +74,8 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
+import pw.barateza.hatch.auth.DebugAuthTestDouble
+import pw.barateza.hatch.auth.DeviceAuthKeyInfo
 import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.SshAuthMode
 import pw.barateza.hatch.model.TunnelConfig
@@ -83,6 +87,13 @@ fun SettingsScreen(
   config: TunnelConfig,
   hostKeyLookup: (HostEndpoint) -> String?,
   onForgetHostKey: (HostEndpoint) -> Unit,
+  deviceKeyInfo: DeviceAuthKeyInfo? = null,
+  lockTimeoutSeconds: Int = 120,
+  invalidateOnBiometricEnrollment: Boolean = true,
+  onGenerateDeviceKey: () -> Unit = {},
+  onCopyDevicePublicKey: () -> Unit = {},
+  onUpdateSecuritySettings: (lockTimeoutSeconds: Int, invalidateOnBiometricEnrollment: Boolean) -> Unit = { _, _ -> },
+  onStartDebugAuthTest: (() -> Unit)? = null,
   onSave: (TunnelConfig) -> Unit,
   onClose: () -> Unit,
   modifier: Modifier = Modifier,
@@ -91,6 +102,11 @@ fun SettingsScreen(
   var showSecrets by remember { mutableStateOf(false) }
   var advancedOpen by remember(config) { mutableStateOf(config.useCloudflareAccess) }
   var hostKeyRevision by remember { mutableIntStateOf(0) }
+  var confirmRegenerateKey by remember { mutableStateOf(false) }
+  var draftLockTimeout by remember(lockTimeoutSeconds) { mutableIntStateOf(lockTimeoutSeconds) }
+  var draftInvalidateOnEnroll by remember(invalidateOnBiometricEnrollment) {
+    mutableStateOf(invalidateOnBiometricEnrollment)
+  }
 
   var sshPort by remember(config) { mutableStateOf(config.sshPort.toString()) }
   var localPort by remember(config) { mutableStateOf(config.localPort.toString()) }
@@ -326,6 +342,102 @@ fun SettingsScreen(
           )
         }
 
+        Section("BUSINESS LOGIN KEY")
+        if (deviceKeyInfo == null) {
+          Text(
+            "No device signing key generated yet. Generate a non-exportable Android Keystore ECDSA P-256 key and manually register its public key on your business server.",
+            color = SignalKit.muted,
+            fontFamily = SignalKit.sans,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+          )
+          Spacer(Modifier.height(8.dp))
+          KeepAliveRow(
+            title = "Generate device signing key",
+            subtitle = "Protected by per-use strong biometrics (fingerprint / strong face). Private key never leaves Android Keystore.",
+            action = "GENERATE",
+            onAction = onGenerateDeviceKey,
+            actionDescription = "Generate business login ECDSA key",
+          )
+        } else {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              "KEY ID · ${deviceKeyInfo.keyId}",
+              style = SignalKit.figures,
+              color = SignalKit.paper,
+              fontSize = 11.5.sp,
+            )
+            Text(
+              if (deviceKeyInfo.invalidated) "INVALIDATED" else "ACTIVE",
+              color = if (deviceKeyInfo.invalidated) SignalKit.fault else SignalKit.accent,
+              fontFamily = SignalKit.sans,
+              fontWeight = FontWeight.SemiBold,
+              fontSize = 10.sp,
+              letterSpacing = 1.sp,
+            )
+          }
+          Spacer(Modifier.height(6.dp))
+          Box(
+            modifier =
+              Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(SignalKit.surface)
+                .border(1.dp, SignalKit.hairline, RoundedCornerShape(12.dp))
+                .padding(12.dp),
+          ) {
+            Text(
+              deviceKeyInfo.publicKeyPem,
+              style = SignalKit.figures,
+              color = SignalKit.mutedStrong,
+              fontSize = 10.sp,
+              lineHeight = 14.sp,
+            )
+          }
+          Spacer(Modifier.height(8.dp))
+          KeepAliveRow(
+            title = "Copy keyId & PEM public key",
+            subtitle = "Paste this public key into your business server configuration.",
+            action = "COPY",
+            onAction = onCopyDevicePublicKey,
+            actionDescription = "Copy device keyId and public key",
+          )
+          KeepAliveRow(
+            title = "Regenerate device key",
+            subtitle = "Creates a new Keystore keypair and clears the current business session. Update your server afterwards.",
+            action = "REGENERATE",
+            onAction = { confirmRegenerateKey = true },
+            actionDescription = "Regenerate business login key",
+          )
+        }
+        StepperRow(
+          title = "Background lock timeout (s)",
+          subtitle = "Re-verify with biometrics after leaving the app for this long.",
+          value = draftLockTimeout,
+          range = 30..600,
+          step = 30,
+          onChange = { draftLockTimeout = it },
+        )
+        ToggleRow(
+          title = "Invalidate key on new biometric",
+          subtitle = "Applies to newly generated keys: adding a new fingerprint/face requires regenerating and updating the server.",
+          checked = draftInvalidateOnEnroll,
+          onChange = { draftInvalidateOnEnroll = it },
+        )
+        if (DebugAuthTestDouble.isAvailable && onStartDebugAuthTest != null) {
+          KeepAliveRow(
+            title = "Debug auth test server",
+            subtitle = "Debug-only loopback server that verifies real ECDSA signatures and serves an interactive test page.",
+            action = "TEST LOGIN",
+            onAction = onStartDebugAuthTest,
+            actionDescription = "Start debug auth test server",
+          )
+        }
+
         Section("ADVANCED")
         KeepAliveRow(
           title = "Cloudflare Access",
@@ -451,6 +563,7 @@ fun SettingsScreen(
             val sp = parsePort(sshPort) ?: config.sshPort
             val lp = parsePort(localPort) ?: config.localPort
             val rp = parsePort(remotePort) ?: config.remotePort
+            onUpdateSecuritySettings(draftLockTimeout, draftInvalidateOnEnroll)
             onSave(
               draft.copy(
                 sshPort = sp,
@@ -469,13 +582,66 @@ fun SettingsScreen(
           Text("Save and close", fontFamily = SignalKit.sans, fontWeight = FontWeight.W600, fontSize = 15.sp)
         }
         Text(
-          "Hatch 0.4.0 · credentials and tokens encrypted with Android Keystore; host key pinned.",
+          "Hatch 0.4.0 · SSH credentials & business signing key protected by Android Keystore.",
           color = SignalKit.muted,
           fontFamily = SignalKit.sans,
           fontSize = 10.5.sp,
           modifier = Modifier.padding(top = 10.dp, bottom = 26.dp),
         )
       }
+    }
+
+    if (confirmRegenerateKey) {
+      AlertDialog(
+        onDismissRequest = { confirmRegenerateKey = false },
+        shape = RoundedCornerShape(2.dp),
+        containerColor = SignalKit.field,
+        titleContentColor = SignalKit.paper,
+        textContentColor = SignalKit.body,
+        title = {
+          Text(
+            "Regenerate device key?",
+            fontFamily = SignalKit.sans,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 20.sp,
+            color = SignalKit.paper,
+          )
+        },
+        text = {
+          Text(
+            "This replaces your Android Keystore ECDSA signing key and clears your active business session. You must copy the new keyId and public key to your server before signing in again.",
+            fontFamily = SignalKit.sans,
+            fontSize = 13.5.sp,
+            lineHeight = 19.sp,
+            color = SignalKit.body,
+          )
+        },
+        confirmButton = {
+          Button(
+            onClick = {
+              confirmRegenerateKey = false
+              onUpdateSecuritySettings(draftLockTimeout, draftInvalidateOnEnroll)
+              onGenerateDeviceKey()
+            },
+            shape = RoundedCornerShape(0.dp),
+            colors =
+              ButtonDefaults.buttonColors(
+                containerColor = SignalKit.paper,
+                contentColor = SignalKit.onPaper,
+              ),
+          ) {
+            Text("REGENERATE", fontFamily = SignalKit.sans, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+          }
+        },
+        dismissButton = {
+          TextButton(
+            onClick = { confirmRegenerateKey = false },
+            colors = ButtonDefaults.textButtonColors(contentColor = SignalKit.muted),
+          ) {
+            Text("CANCEL", fontFamily = SignalKit.sans, fontSize = 12.sp)
+          }
+        },
+      )
     }
   }
 }

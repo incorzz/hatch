@@ -54,7 +54,7 @@
 ### 2.3 内置全屏业务页与客户端界面
 
 - [x] 将 [MainActivity](../app/src/main/java/pw/barateza/hatch/MainActivity.kt) 基类由 `ComponentActivity` 改为 `FragmentActivity`（以支持 `BiometricPrompt`，保持现有 Material 无 ActionBar 主题不变）。
-- [ ] 补齐改造后的核心界面与状态机：
+- [x] 补齐改造后的核心界面与状态机：
   - **空闲 / 锁定页**：冷启动自动建隧道并触发认证；取消验证、认证失败或主动断开后停留在本页，提供重试、设置和断开入口，不循环弹窗。
   - **设置页密钥区**：支持一键生成本机业务签名密钥、展示并复制公钥与 `keyId`、以及手动重建密钥（替换前提示需同步更新服务端公钥）。
   - **全屏业务页**：替代 [TunnelController](../app/src/main/java/pw/barateza/hatch/runtime/TunnelController.kt) 的外部浏览器入口，提供不与系统边缘返回手势冲突的返回、设置、断开与退出登录入口，并在切网时于顶部叠加原生重连提示条。
@@ -67,10 +67,10 @@
 
 ### 2.4 原生生物识别与设备签名
 
-- [ ] 保留现有 [SecretStore](../engine/src/main/java/pw/barateza/hatch/engine/SecretStore.kt) 加密存储 SSH 凭据。为业务登录单独在 `AndroidKeyStore` 中创建不可导出的 ECDSA P-256 签名密钥（`PURPOSE_SIGN`、`DIGEST_SHA256`、`setUserAuthenticationRequired(true)`、`setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG)`），不采集或上传生物特征数据。
-- [ ] 使用 [BiometricPrompt](https://developer.android.com/identity/sign-in/biometric-auth) 搭配 `CryptoObject(Signature)` 逐次授权签名。每次登录使用服务端新下发的挑战；签名失败、取消或超时均保持锁定。
-- [ ] 客户端不盲签服务端返回的任意裸字节：按固定域分隔格式拼接待签数据（例如 `hatch-login-v1\n<keyId>\n<challengeId>\n<challenge>`）后再签名，且仅在当前隧道处于 `isLive` 并由本 session 绑定端口时发起认证请求。
-- [ ] 手动重新生成密钥或发生 `KeyPermanentlyInvalidatedException` 时，清理本地业务会话并引导用户复制新公钥更新服务端配置。保留未来敏感操作二次签名的域分隔扩展点（与登录域严格隔离）。
+- [x] 保留现有 [SecretStore](../engine/src/main/java/pw/barateza/hatch/engine/SecretStore.kt) 加密存储 SSH 凭据。为业务登录单独在 `AndroidKeyStore` 中创建不可导出的 ECDSA P-256 签名密钥（`PURPOSE_SIGN`、`DIGEST_SHA256`、`setUserAuthenticationRequired(true)`、`setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG)`），不采集或上传生物特征数据。
+- [x] 使用 [BiometricPrompt](https://developer.android.com/identity/sign-in/biometric-auth) 搭配 `CryptoObject(Signature)` 逐次授权签名。每次登录使用服务端新下发的挑战；签名失败、取消或超时均保持锁定。
+- [x] 客户端不盲签服务端返回的任意裸字节：按固定域分隔格式拼接待签数据（例如 `hatch-login-v1\n<keyId>\n<challengeId>\n<challenge>`）后再签名，且仅在当前隧道处于 `isLive` 并由本 session 绑定端口时发起认证请求。
+- [x] 手动重新生成密钥或发生 `KeyPermanentlyInvalidatedException` 时，清理本地业务会话并引导用户复制新公钥更新服务端配置。保留未来敏感操作二次签名的域分隔扩展点（与登录域严格隔离）。
 
 **平台说明**　`AUTH_BIOMETRIC_STRONG` 覆盖设备上的强指纹与达标强面容/虹膜，本方案不强求区分生物识别形态，也不引入硬件密钥证明（Key Attestation），信任根来自用户本人向服务端手工配置公钥以及本机硬件 Keystore 的逐次生物识别约束。
 
@@ -78,8 +78,8 @@
 
 - [x] 保留 Cloudflare Access 时，解析登录入口 URL，要求 HTTPS 并严格核对 Cloudflare Access 域名边界或目标主机上的 `/cdn-cgi/access/` 路径。统一复用引擎的 `Jwt.isUsable` 判断有效期，移除 [AuthActivity](../app/src/main/java/pw/barateza/hatch/ui/auth/AuthActivity.kt) 中重复的正则解码；修复用户在 `AuthActivity` 取消登录（`RESULT_CANCELED`）后引擎长期卡在 `NEEDS_AUTH` 与前台服务不退出的问题。
 - [x] 使用 `androidx.webkit` 的 [WebView 多配置文件](https://developer.android.com/reference/androidx/webkit/Profile) 将 `AuthActivity` 与业务页的 Cookie、WebStorage 彻底隔离；`AuthActivity` 清理状态时仅清理其专属 Profile，并在调用 `deleteProfile` 前先销毁对应 WebView。
-- [ ] 为 `TunnelConfig` 覆盖脱敏 `toString()`，遮蔽私钥、口令、密码和带凭证 URL。传给 JSch 的临时凭据字节数组在使用完毕后清零。诊断信息与日志不记录挑战签名、Cookie 或令牌。
-- [ ] 保留 `allowBackup=false`，在 [data_extraction_rules.xml](../app/src/main/res/xml/data_extraction_rules.xml) 的 `<cloud-backup>` 与 `<device-transfer>` 中对 `root`、`file`、`database`、`sharedpref`、`external` 全部排除 `.` 并在 Manifest 挂载，完整覆盖所有配置、主机指纹、凭据与 WebView `app_webview/` 会话数据。实现时同步更新 [威胁模型](threat-model.md) 和 [隐私说明](privacy.md)。
+- [x] 为 `TunnelConfig` 覆盖脱敏 `toString()`，遮蔽私钥、口令、密码和带凭证 URL。传给 JSch 的临时凭据字节数组在使用完毕后清零。诊断信息与日志不记录挑战签名、Cookie 或令牌。
+- [x] 保留 `allowBackup=false`，在 [data_extraction_rules.xml](../app/src/main/res/xml/data_extraction_rules.xml) 的 `<cloud-backup>` 与 `<device-transfer>` 中对 `root`、`file`、`database`、`sharedpref`、`external` 全部排除 `.` 并在 Manifest 挂载，完整覆盖所有配置、主机指纹、凭据与 WebView `app_webview/` 会话数据。实现时同步更新 [威胁模型](threat-model.md) 和 [隐私说明](privacy.md)。
 
 ## 3. 后端接入条件
 
