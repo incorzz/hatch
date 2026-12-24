@@ -3,6 +3,7 @@ package pw.barateza.hatch.runtime
 import android.content.Context
 import androidx.core.content.edit
 import pw.barateza.hatch.engine.SecretStore
+import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.SshAuthMode
 import pw.barateza.hatch.model.TunnelConfig
 import pw.barateza.hatch.ui.Variant
@@ -29,6 +30,7 @@ class SettingsStore(context: Context) {
     set(value) {
       prefs.edit {
         putString("host", value.host)
+        putInt("sshPort", value.sshPort)
         putString("user", value.sshUser)
         putBoolean("access", value.useCloudflareAccess)
         putInt("localPort", value.localPort)
@@ -75,8 +77,9 @@ class SettingsStore(context: Context) {
   private fun baseConfig(): TunnelConfig =
     TunnelConfig(
       host = prefs.getString("host", null) ?: TunnelConfig().host,
+      sshPort = prefs.getInt("sshPort", HostEndpoint.DEFAULT_SSH_PORT),
       sshUser = prefs.getString("user", null) ?: TunnelConfig().sshUser,
-      useCloudflareAccess = prefs.getBoolean("access", true),
+      useCloudflareAccess = prefs.getBoolean("access", false),
       localPort = prefs.getInt("localPort", 3080),
       remoteHost = prefs.getString("remoteHost", null) ?: "127.0.0.1",
       remotePort = prefs.getInt("remotePort", 3080),

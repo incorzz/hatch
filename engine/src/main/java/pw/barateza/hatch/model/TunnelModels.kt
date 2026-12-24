@@ -67,9 +67,11 @@ data class TunnelError(
 
 /** A host key the user has not pinned yet. The engine will not proceed until it is trusted. */
 data class HostKeyChallenge(
-  val host: String,
+  val endpoint: HostEndpoint,
   val fingerprint: String,
-)
+) {
+  val host: String get() = endpoint.securityLabel
+}
 
 data class TunnelMetrics(
   val rttMs: Long = 0L,
@@ -141,8 +143,9 @@ enum class SshAuthMode { KEY, PASSWORD }
  */
 data class TunnelConfig(
   val host: String = "",
+  val sshPort: Int = HostEndpoint.DEFAULT_SSH_PORT,
   val sshUser: String = "",
-  val useCloudflareAccess: Boolean = true,
+  val useCloudflareAccess: Boolean = false,
   val localPort: Int = 3080,
   /** Optional authenticated harness URL, e.g. http://127.0.0.1:3080/?token=… */
   val harnessUrl: String = "",
@@ -161,6 +164,19 @@ data class TunnelConfig(
   val demoMode: Boolean = false,
 ) {
   val localUrl: String get() = "http://127.0.0.1:$localPort"
-  val endpointLabel: String get() = host.ifBlank { "no endpoint" }
+  val hostEndpoint: HostEndpoint get() = HostEndpoint.from(this)
+  val endpointLabel: String get() = hostEndpoint.displayLabel
   val forwardLabel: String get() = "127.0.0.1:$localPort → $remoteHost:$remotePort"
+
+  override fun toString(): String =
+    "TunnelConfig(" +
+      "host=$host, sshPort=$sshPort, sshUser=$sshUser, " +
+      "useCloudflareAccess=$useCloudflareAccess, localPort=$localPort, " +
+      "harnessUrl=${redact(harnessUrl)}, remoteHost=$remoteHost, remotePort=$remotePort, " +
+      "authMode=$authMode, privateKey=${redact(privateKey)}, " +
+      "keyPassphrase=${redact(keyPassphrase)}, password=${redact(password)}, " +
+      "maxRetries=$maxRetries, baseDelayMs=$baseDelayMs, maxDelayMs=$maxDelayMs, " +
+      "jitter=$jitter, keepAliveSeconds=$keepAliveSeconds, adaptive=$adaptive, demoMode=$demoMode)"
+
+  private fun redact(secret: String): String = if (secret.isEmpty()) "<empty>" else "<redacted>"
 }

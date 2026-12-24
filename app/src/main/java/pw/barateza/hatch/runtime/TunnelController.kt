@@ -36,6 +36,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import pw.barateza.hatch.engine.HostKeyStore
 import pw.barateza.hatch.engine.TunnelEngine
+import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.Phase
 import pw.barateza.hatch.model.SshAuthMode
 import pw.barateza.hatch.model.TunnelConfig
@@ -292,7 +293,7 @@ class TunnelController(
 
   override fun trustHostKey() {
     val challenge = realEngine.state.value.hostKeyChallenge ?: return
-    hostKeys.pin(challenge.host, challenge.fingerprint)
+    hostKeys.pin(challenge.endpoint, challenge.fingerprint)
     startTunnel(_config.value)
   }
 
@@ -302,15 +303,21 @@ class TunnelController(
     appContext.stopService(Intent(appContext, TunnelService::class.java))
   }
 
-  fun hostKeyFingerprint(host: String = _config.value.host): String? = hostKeys.fingerprint(host)
+  fun hostKeyFingerprint(endpoint: HostEndpoint = _config.value.hostEndpoint): String? =
+    hostKeys.fingerprint(endpoint)
 
-  fun forgetHostKey() {
-    val config = _config.value
-    hostKeys.forget(config.host)
-    realEngine.stop()
-    TunnelService.markStopped(appContext)
-    appContext.stopService(Intent(appContext, TunnelService::class.java))
-    Toast.makeText(appContext, "Host key forgotten; the next connect will ask again", Toast.LENGTH_SHORT).show()
+  fun forgetHostKey(endpoint: HostEndpoint = _config.value.hostEndpoint) {
+    hostKeys.forget(endpoint)
+    if (endpoint == _config.value.hostEndpoint) {
+      realEngine.stop()
+      TunnelService.markStopped(appContext)
+      appContext.stopService(Intent(appContext, TunnelService::class.java))
+    }
+    Toast.makeText(
+      appContext,
+      "Host key forgotten for ${endpoint.securityLabel}; the next connect will ask again",
+      Toast.LENGTH_SHORT,
+    ).show()
   }
 
   override fun retryNow() {
@@ -363,10 +370,10 @@ class TunnelController(
       appendLine("phase: ${state.tunnel.phase}")
       appendLine("attempt: ${state.tunnel.attempt}/${state.tunnel.maxAttempts}")
       appendLine("quality: ${state.tunnel.quality} · rtt=${state.tunnel.metrics.rttMs}ms · jitter=${state.tunnel.metrics.jitterMs}ms")
-      appendLine("endpoint: ${state.config.host} as ${state.config.sshUser}")
+      appendLine("endpoint: ${state.config.hostEndpoint.securityLabel} as ${state.config.sshUser}")
       appendLine("forward: ${state.config.forwardLabel}")
       appendLine("network: ${state.tunnel.networkType}")
-      appendLine("host key: ${hostKeys.fingerprint(state.config.host) ?: "not pinned"}")
+      appendLine("host key: ${hostKeys.fingerprint(state.config.hostEndpoint) ?: "not pinned"}")
       appendLine("error: ${state.tunnel.error?.title ?: "none"}")
       appendLine("--- log ---")
       state.tunnel.logs.takeLast(60).forEach { line ->

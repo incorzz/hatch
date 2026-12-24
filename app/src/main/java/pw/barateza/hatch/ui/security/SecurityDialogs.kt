@@ -62,7 +62,7 @@ fun HostKeyDialog(
         )
         Spacer(Modifier.height(14.dp))
         Text(
-          challenge.host,
+          challenge.endpoint.securityLabel,
           fontFamily = SignalKit.sans,
           fontWeight = FontWeight.Medium,
           fontSize = 14.sp,

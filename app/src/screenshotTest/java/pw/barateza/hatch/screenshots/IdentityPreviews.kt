@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
 import com.android.tools.screenshot.PreviewTest
+import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.HostKeyChallenge
 import pw.barateza.hatch.model.Phase
 import pw.barateza.hatch.model.Quality
@@ -225,7 +226,7 @@ fun SignalSettingsPreview() {
   HatchTheme(darkTheme = true) {
     SettingsScreen(
       config = Sample.config,
-      hostKeyFingerprint = "SHA256:3d6b1f0c9a41e7b25c8d0af6e94b73c1d2a5f8e7b0c3a6d9e2f4b7c0a3d6e9f2",
+      hostKeyLookup = { "SHA256:3d6b1f0c9a41e7b25c8d0af6e94b73c1d2a5f8e7b0c3a6d9e2f4b7c0a3d6e9f2" },
       onForgetHostKey = {},
       onSave = {},
       onClose = {},
@@ -241,7 +242,7 @@ fun SignalHostKeyPreview() {
     HostKeyDialog(
       challenge =
         HostKeyChallenge(
-          host = "ssh.example.com",
+          endpoint = HostEndpoint.direct("ssh.example.com", 22),
           fingerprint = "SHA256:3d6b1f0c9a41e7b25c8d0af6e94b73c1d2a5f8e7b0c3a6d9e2f4b7c0a3d6e9f2",
         ),
       onTrust = {},

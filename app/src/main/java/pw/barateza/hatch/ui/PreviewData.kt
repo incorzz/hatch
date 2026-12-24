@@ -19,6 +19,7 @@ object Sample {
     TunnelConfig(
       host = "ssh.example.com",
       sshUser = "user",
+      useCloudflareAccess = true,
       localPort = 3080,
       remoteHost = "127.0.0.1",
       remotePort = 3080,

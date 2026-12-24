@@ -176,7 +176,7 @@ fun HatchRoot(
       ) {
         SettingsScreen(
           config = ui.config,
-          hostKeyFingerprint = controller.hostKeyFingerprint(),
+          hostKeyLookup = controller::hostKeyFingerprint,
           onForgetHostKey = controller::forgetHostKey,
           onSave = { updated ->
             controller.updateConfig(updated)

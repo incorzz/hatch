@@ -49,6 +49,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -71,6 +72,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
+import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.SshAuthMode
 import pw.barateza.hatch.model.TunnelConfig
 import pw.barateza.hatch.theme.HatchTheme
@@ -79,15 +81,18 @@ import pw.barateza.hatch.ui.identity.SignalKit
 @Composable
 fun SettingsScreen(
   config: TunnelConfig,
-  hostKeyFingerprint: String?,
-  onForgetHostKey: () -> Unit,
+  hostKeyLookup: (HostEndpoint) -> String?,
+  onForgetHostKey: (HostEndpoint) -> Unit,
   onSave: (TunnelConfig) -> Unit,
   onClose: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   var draft by remember(config) { mutableStateOf(config) }
   var showSecrets by remember { mutableStateOf(false) }
+  var advancedOpen by remember(config) { mutableStateOf(config.useCloudflareAccess) }
+  var hostKeyRevision by remember { mutableIntStateOf(0) }
 
+  var sshPort by remember(config) { mutableStateOf(config.sshPort.toString()) }
   var localPort by remember(config) { mutableStateOf(config.localPort.toString()) }
   var remoteHost by remember(config) { mutableStateOf(config.remoteHost) }
   var remotePort by remember(config) { mutableStateOf(config.remotePort.toString()) }
@@ -95,9 +100,24 @@ fun SettingsScreen(
   val context = LocalContext.current
 
   val parsePort: (String) -> Int? = { it.toIntOrNull()?.takeIf { p -> p in 1..65535 } }
+  val activeEndpoint =
+    remember(draft.host, sshPort, draft.useCloudflareAccess) {
+      HostEndpoint.from(draft.copy(sshPort = parsePort(sshPort) ?: draft.sshPort))
+    }
+  val hostKeyFingerprint =
+    remember(activeEndpoint, hostKeyRevision) {
+      if (activeEndpoint.connectHost.isBlank()) null else hostKeyLookup(activeEndpoint)
+    }
+  val hostValid =
+    activeEndpoint.connectHost.isNotBlank() &&
+      activeEndpoint.connectHost.none(Char::isWhitespace) &&
+      !activeEndpoint.connectHost.contains('[') &&
+      !activeEndpoint.connectHost.contains(']') &&
+      (draft.useCloudflareAccess || !HostEndpoint.hasUnexpectedPortSuffix(activeEndpoint.connectHost))
   val valid =
-    draft.host.isNotBlank() &&
+    hostValid &&
       draft.sshUser.isNotBlank() &&
+      parsePort(sshPort) != null &&
       parsePort(localPort) != null &&
       parsePort(remotePort) != null &&
       remoteHost.isNotBlank()
@@ -152,20 +172,35 @@ fun SettingsScreen(
           label = "SSH host",
           value = draft.host,
           onChange = { draft = draft.copy(host = it.trim()) },
-          placeholder = "ssh.example.com",
+          placeholder = "ssh.example.com or 2001:db8::1",
         )
-        Field(
-          label = "SSH user",
-          value = draft.sshUser,
-          onChange = { draft = draft.copy(sshUser = it.trim()) },
-          placeholder = "user",
-        )
-        ToggleRow(
-          title = "Cloudflare Access",
-          subtitle = "Authenticate through the browser, then carry SSH over wss:// (port 443).",
-          checked = draft.useCloudflareAccess,
-          onChange = { draft = draft.copy(useCloudflareAccess = it) },
-        )
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+          Field(
+            label = "SSH user",
+            value = draft.sshUser,
+            onChange = { draft = draft.copy(sshUser = it.trim()) },
+            placeholder = "user",
+            modifier = Modifier.weight(1.35f),
+          )
+          Field(
+            label = "SSH port",
+            value = sshPort,
+            onChange = { sshPort = it.filter(Char::isDigit).take(5) },
+            placeholder = "22",
+            modifier = Modifier.weight(0.65f),
+            keyboardType = KeyboardType.Number,
+          )
+        }
+        if (draft.useCloudflareAccess) {
+          Text(
+            "Cloudflare Access is enabled in Advanced: SSH runs over wss:// (port 443). SSH port applies when using direct TCP.",
+            color = SignalKit.muted,
+            fontFamily = SignalKit.sans,
+            fontSize = 10.5.sp,
+            lineHeight = 15.sp,
+          )
+          Spacer(Modifier.height(6.dp))
+        }
 
         Section("LOCAL FORWARD")
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -278,6 +313,16 @@ fun SettingsScreen(
         )
 
         Section("SSH HOST KEY")
+        if (activeEndpoint.connectHost.isNotBlank()) {
+          Text(
+            activeEndpoint.securityLabel,
+            color = SignalKit.body,
+            fontFamily = SignalKit.sans,
+            fontWeight = FontWeight.W500,
+            fontSize = 12.sp,
+          )
+          Spacer(Modifier.height(4.dp))
+        }
         Text(
           hostKeyFingerprint ?: "No host key pinned yet. The next connection will show a fingerprint for approval.",
           color = if (hostKeyFingerprint == null) SignalKit.muted else SignalKit.accent,
@@ -289,10 +334,35 @@ fun SettingsScreen(
           Spacer(Modifier.height(8.dp))
           KeepAliveRow(
             title = "Forget pinned key",
-            subtitle = "The next connection will ask you to approve the host again. Use only after a planned server rekey.",
+            subtitle = "The next connection will ask you to approve ${activeEndpoint.securityLabel} again. Use only after a planned server rekey.",
             action = "FORGET",
-            onAction = onForgetHostKey,
-            actionDescription = "Forget pinned host key",
+            onAction = {
+              onForgetHostKey(activeEndpoint)
+              hostKeyRevision += 1
+            },
+            actionDescription = "Forget pinned host key for ${activeEndpoint.securityLabel}",
+          )
+        }
+
+        Section("ADVANCED")
+        KeepAliveRow(
+          title = "Cloudflare Access",
+          subtitle =
+            if (draft.useCloudflareAccess) {
+              "Enabled · SSH over wss:// (port 443)"
+            } else {
+              "Optional · only needed if SSH is published behind Cloudflare Access"
+            },
+          action = if (advancedOpen) "HIDE" else "SHOW",
+          onAction = { advancedOpen = !advancedOpen },
+          actionDescription = if (advancedOpen) "Hide Cloudflare Access settings" else "Show Cloudflare Access settings",
+        )
+        if (advancedOpen) {
+          ToggleRow(
+            title = "Use Cloudflare Access",
+            subtitle = "Authenticate through the browser, then carry SSH over wss:// (port 443).",
+            checked = draft.useCloudflareAccess,
+            onChange = { draft = draft.copy(useCloudflareAccess = it) },
           )
         }
 
@@ -396,10 +466,12 @@ fun SettingsScreen(
         Spacer(Modifier.height(26.dp))
         Button(
           onClick = {
+            val sp = parsePort(sshPort) ?: config.sshPort
             val lp = parsePort(localPort) ?: config.localPort
             val rp = parsePort(remotePort) ?: config.remotePort
             onSave(
               draft.copy(
+                sshPort = sp,
                 localPort = lp,
                 remotePort = rp,
                 remoteHost = remoteHost.trim(),

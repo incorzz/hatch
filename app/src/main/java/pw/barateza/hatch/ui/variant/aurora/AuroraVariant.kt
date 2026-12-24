@@ -891,7 +891,11 @@ private fun RelayCard(state: HatchUiState, accent: Color) {
           fontSize = 14.sp,
         )
         Text(
-          if (state.config.useCloudflareAccess) "Cloudflare Access · wss:// · 443" else "Direct TCP · port 22",
+          if (state.config.useCloudflareAccess) {
+            "Cloudflare Access · wss:// · 443"
+          } else {
+            "Direct TCP · port ${state.config.sshPort}"
+          },
           color = HatchPalette.Fog,
           fontFamily = Inter,
           fontSize = 10.sp,

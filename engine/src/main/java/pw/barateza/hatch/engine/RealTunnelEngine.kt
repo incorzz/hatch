@@ -2,14 +2,13 @@ package pw.barateza.hatch.engine
 
 import android.content.Context
 import android.util.Log
-import com.jcraft.jsch.HostKey
-import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.Session
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Arrays
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
@@ -37,6 +36,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import pw.barateza.hatch.model.ErrorKind
+import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.HostKeyChallenge
 import pw.barateza.hatch.model.LogLevel
 import pw.barateza.hatch.model.LogLine
@@ -424,7 +424,7 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
               it.copy(
                 phase = Phase.NEEDS_HOST_KEY,
                 attempt = 0,
-                hostKeyChallenge = HostKeyChallenge(failure.host, failure.fingerprint),
+                hostKeyChallenge = HostKeyChallenge(failure.endpoint, failure.fingerprint),
                 authUrl = null,
                 error = null,
                 retryDelayMs = null,
@@ -434,7 +434,7 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
             log(
               loopGeneration,
               LogLevel.WARN,
-              "Host key is not pinned yet: ${failure.fingerprint}; waiting for user approval",
+              "Host key for ${failure.endpoint.securityLabel} is not pinned yet: ${failure.fingerprint}; waiting for user approval",
             )
             return
           }
@@ -445,7 +445,7 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
                 kind = ErrorKind.HOST_KEY,
                 title = "The host key changed",
                 detail =
-                  "Expected ${failure.expected}, but ${failure.host} presented ${failure.actual}. " +
+                  "Expected ${failure.expected}, but ${failure.endpoint.securityLabel} presented ${failure.actual}. " +
                     "Refusing to connect. If the server was rekeyed on purpose, forget the pin in Settings.",
                 retryable = false,
               )
@@ -682,6 +682,7 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
     onStable: () -> Unit,
   ): Nothing {
     val connectTimeoutMs = currentConnectTimeoutMs()
+    val endpoint = cfg.hostEndpoint
     var socket: Socket? = null
     var session: Session? = null
     var connectedAtNanos: Long? = null
@@ -699,7 +700,7 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
         duct = CloudflareAccess.openTunnel(webSocketClient, cfg.host, token, connectTimeoutMs)
         socket = duct
       } else {
-        socket = openDirectSocket(cfg, connectTimeoutMs)
+        socket = openDirectSocket(endpoint, connectTimeoutMs)
         duct = null
       }
       liveSocket = socket
@@ -712,69 +713,81 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
         if (cfg.useCloudflareAccess) {
           "WebSocket transport established in ${transportMs}ms"
         } else {
-          "Direct TCP transport established in ${transportMs}ms"
+          "Direct TCP transport (${endpoint.securityLabel}) established in ${transportMs}ms"
         },
       )
 
       val jsch = JSch()
-      when (cfg.authMode) {
-        SshAuthMode.KEY -> {
-          val passphrase =
-            cfg.keyPassphrase.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
-          try {
-            jsch.addIdentity(
-              "hatch",
-              cfg.privateKey.toByteArray(Charsets.UTF_8),
-              null,
-              passphrase,
-            )
-          } catch (failure: Throwable) {
-            // JSch can throw low-level parsing exceptions (including AIOOBE) for malformed PEM.
-            // A bad key is a configuration error: never burn retries on it.
-            throw ConfigException(
-              "The SSH private key could not be parsed (${failure.message ?: failure::class.java.simpleName}).",
-            )
-          }
-        }
-
-        SshAuthMode.PASSWORD -> Unit
-      }
-
-      val newSession = jsch.getSession(cfg.sshUser, cfg.host, SSH_PORT)
-      session = newSession
-      liveSession = newSession
-      ensureCurrent(connectGeneration)
-
-      val hostKeys = PinnedHostKeyRepository(hostKeyStore, cfg.host)
-      newSession.hostKeyRepository = hostKeys
-      newSession.setConfig("StrictHostKeyChecking", "yes")
-      if (cfg.authMode == SshAuthMode.PASSWORD) {
-        newSession.setPassword(cfg.password.toByteArray(Charsets.UTF_8))
-      }
-      newSession.setSocketFactory(PreconnectedSocketFactory(requireNotNull(socket)))
-
-      // Setting this before connect makes JSch start its reader with the keepalive timeout;
-      // the spec-mandated call after connect re-asserts/updates it below.
-      newSession.setServerAliveInterval(currentKeepAliveMs())
-      newSession.setServerAliveCountMax(SERVER_ALIVE_COUNT_MAX)
-
-      log(
-        connectGeneration,
-        LogLevel.INFO,
-        "SSH handshake with ${cfg.sshUser}@${cfg.host}:$SSH_PORT ...",
-      )
+      var privateKeyBytes: ByteArray? = null
+      var passphraseBytes: ByteArray? = null
+      var passwordBytes: ByteArray? = null
+      val newSession: Session
       try {
-        newSession.connect(connectTimeoutMs.toInt())
-      } catch (failure: Throwable) {
-        // JSch turns a missing/changed repository entry into a generic JSchException. The
-        // repository keeps the exact reason so the UI can distinguish first use from an attack.
-        hostKeys.unknownFingerprint?.let { fingerprint ->
-          throw UnknownHostKeyException(cfg.host, fingerprint)
+        when (cfg.authMode) {
+          SshAuthMode.KEY -> {
+            privateKeyBytes = cfg.privateKey.toByteArray(Charsets.UTF_8)
+            passphraseBytes =
+              cfg.keyPassphrase.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
+            try {
+              jsch.addIdentity(
+                "hatch",
+                privateKeyBytes,
+                null,
+                passphraseBytes,
+              )
+            } catch (failure: Throwable) {
+              // JSch can throw low-level parsing exceptions (including AIOOBE) for malformed PEM.
+              // A bad key is a configuration error: never burn retries on it.
+              throw ConfigException(
+                "The SSH private key could not be parsed (${failure.message ?: failure::class.java.simpleName}).",
+              )
+            }
+          }
+
+          SshAuthMode.PASSWORD -> Unit
         }
-        hostKeys.mismatch?.let { (expected, actual) ->
-          throw HostKeyMismatchException(cfg.host, expected, actual)
+
+        newSession = jsch.getSession(cfg.sshUser, endpoint.connectHost, endpoint.port)
+        session = newSession
+        liveSession = newSession
+        ensureCurrent(connectGeneration)
+
+        val hostKeys = PinnedHostKeyRepository(hostKeyStore, endpoint)
+        newSession.hostKeyRepository = hostKeys
+        newSession.setConfig("StrictHostKeyChecking", "yes")
+        if (cfg.authMode == SshAuthMode.PASSWORD) {
+          passwordBytes = cfg.password.toByteArray(Charsets.UTF_8)
+          newSession.setPassword(passwordBytes)
         }
-        throw failure
+        newSession.setSocketFactory(PreconnectedSocketFactory(requireNotNull(socket)))
+
+        // Setting this before connect makes JSch start its reader with the keepalive timeout;
+        // the spec-mandated call after connect re-asserts/updates it below.
+        newSession.setServerAliveInterval(currentKeepAliveMs())
+        newSession.setServerAliveCountMax(SERVER_ALIVE_COUNT_MAX)
+
+        log(
+          connectGeneration,
+          LogLevel.INFO,
+          "SSH handshake with ${cfg.sshUser}@${endpoint.securityLabel} ...",
+        )
+        try {
+          newSession.connect(connectTimeoutMs.toInt())
+        } catch (failure: Throwable) {
+          // JSch turns a missing/changed repository entry into a generic JSchException. The
+          // repository keeps the exact reason so the UI can distinguish first use from an attack.
+          hostKeys.unknownFingerprint?.let { fingerprint ->
+            throw UnknownHostKeyException(endpoint, fingerprint)
+          }
+          hostKeys.mismatch?.let { (expected, actual) ->
+            throw HostKeyMismatchException(endpoint, expected, actual)
+          }
+          throw failure
+        }
+      } finally {
+        privateKeyBytes?.let { Arrays.fill(it, 0.toByte()) }
+        passphraseBytes?.let { Arrays.fill(it, 0.toByte()) }
+        passwordBytes?.let { Arrays.fill(it, 0.toByte()) }
       }
       ensureCurrent(connectGeneration)
 
@@ -785,7 +798,7 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
         newSession.setPortForwardingL(
           "127.0.0.1",
           cfg.localPort,
-          cfg.remoteHost,
+          HostEndpoint.normalizeHost(cfg.remoteHost),
           cfg.remotePort,
         )
       if (boundPort != cfg.localPort) {
@@ -852,11 +865,11 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
     }
   }
 
-  private fun openDirectSocket(cfg: TunnelConfig, timeoutMs: Long): Socket {
+  private fun openDirectSocket(endpoint: HostEndpoint, timeoutMs: Long): Socket {
     val socket = Socket()
     try {
       socket.tcpNoDelay = true
-      socket.connect(InetSocketAddress(cfg.host, SSH_PORT), timeoutMs.toInt())
+      socket.connect(InetSocketAddress(endpoint.connectHost, endpoint.port), timeoutMs.toInt())
       socket.soTimeout = timeoutMs.toInt()
       return socket
     } catch (failure: Throwable) {
@@ -1071,24 +1084,7 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
   // Validation / classification helpers
   // ---------------------------------------------------------------------------------------------
 
-  private fun validateConfig(cfg: TunnelConfig): TunnelError? {
-    val detail =
-      when {
-        cfg.host.isBlank() -> "The SSH host is empty."
-        cfg.sshUser.isBlank() -> "The SSH user is empty."
-        cfg.localPort !in 1..65535 ->
-          "The local port must be a fixed port in 1..65535 (0 would ask the OS for a random port)."
-        cfg.remoteHost.isBlank() -> "The remote host is empty."
-        cfg.remotePort !in 1..65535 -> "The remote port must be in 1..65535."
-        cfg.authMode == SshAuthMode.KEY && cfg.privateKey.isBlank() ->
-          "SSH key authentication needs a private key."
-        cfg.authMode == SshAuthMode.PASSWORD && cfg.password.isEmpty() ->
-          "SSH password authentication needs a password."
-        cfg.baseDelayMs < 0L || cfg.maxDelayMs < 0L -> "Retry delays must not be negative."
-        else -> null
-      } ?: return null
-    return TunnelError(ErrorKind.CONFIG, "Invalid configuration", detail, retryable = false)
-  }
+  private fun validateConfig(cfg: TunnelConfig): TunnelError? = TunnelConfigValidator.validate(cfg)
 
   private fun FailureClassification.toTunnelError(
     failure: Throwable,
@@ -1181,52 +1177,10 @@ class RealTunnelEngine(context: Context) : TunnelEngine {
     var everConnected: Boolean = false
   }
 
-  /**
-   * JSch repository backed by [HostKeyStore]. It returns JSch's normal "not included" / "changed"
-   * results (so JSch produces its standard exception) and records the exact fingerprint for the
-   * engine to translate into a user-facing challenge.
-   */
-  private class PinnedHostKeyRepository(
-    private val store: HostKeyStore,
-    private val expectedHost: String,
-  ) : HostKeyRepository {
-    @Volatile var unknownFingerprint: String? = null
-    @Volatile var mismatch: Pair<String, String>? = null
-
-    override fun check(host: String, key: ByteArray): Int {
-      val fingerprint = HostKeyFingerprint.of(key)
-      val pinned = store.fingerprint(expectedHost) ?: store.fingerprint(host)
-      return when {
-        pinned == null -> {
-          if (unknownFingerprint == null) unknownFingerprint = fingerprint
-          HostKeyRepository.NOT_INCLUDED
-        }
-        pinned == fingerprint -> HostKeyRepository.OK
-        else -> {
-          if (mismatch == null) mismatch = pinned to fingerprint
-          HostKeyRepository.CHANGED
-        }
-      }
-    }
-
-    override fun add(hostkey: HostKey, ui: com.jcraft.jsch.UserInfo?) = Unit
-
-    override fun remove(host: String, type: String) = Unit
-
-    override fun remove(host: String, type: String, key: ByteArray) = Unit
-
-    override fun getKnownHostsRepositoryID(): String = "hatch-pinned"
-
-    override fun getHostKey(): Array<HostKey> = emptyArray()
-
-    override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
-  }
-
   private companion object {
     const val TAG = "HatchTunnelEngine"
     const val MAX_LOG_LINES = 120
 
-    const val SSH_PORT = 22
     const val SERVER_ALIVE_COUNT_MAX = 2
     const val TOKEN_SKEW_MS = 60_000L
     const val STABLE_RESET_MS = 45_000L

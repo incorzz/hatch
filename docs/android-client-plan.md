@@ -37,10 +37,10 @@
 
 - [x] 将 `app` 与 `engine` 的 `minSdk` 升级至 36（Android 16），移除低版本兼容分支与旧版明文迁移代码；在 [libs.versions.toml](../gradle/libs.versions.toml) 中补充 `androidx.biometric`、`androidx.fragment`、`androidx.webkit` 与 `kotlinx-serialization-json`。
 - [x] 将 [.github/workflows/android.yml](../.github/workflows/android.yml) 与 [README.md](../README.md) 的构建 JDK 同步升级至 OpenJDK 25 LTS（字节码目标保持 17）。
-- [ ] 新增 `sshPort`，贯穿设置页、配置保存与读取、参数校验、TCP 连接和 JSch 握手。三个端口均校验为 1–65535，正确处理 IPv6 字面量的括号去除（连接）与展示（`[ipv6]:port`）。Cloudflare 的 WebSocket 入口保持独立。
-- [ ] [HostKeyFingerprint](../engine/src/main/java/pw/barateza/hatch/engine/HostKeyFingerprint.kt) 直接改用 OpenSSH 兼容的 `SHA256:` 加标准 Base64（无末尾填充），不保留旧版 Base64URL 兼容。
-- [ ] [HostKeyStore](../engine/src/main/java/pw/barateza/hatch/engine/HostKeyStore.kt) 按传输模式（直连 / Cloudflare）、规范化主机和端口区分端点记录，兼容 IPv6。[HostKeyChallenge](../engine/src/main/java/pw/barateza/hatch/model/TunnelModels.kt) 携带完整端点信息，核对、保存、查询和忘记指纹统一使用同一端点，避免审批期间配置变更导致错绑。密钥变化时拒绝连接，禁止自动替换。
-- [ ] 默认采用直连 SSH（`useCloudflareAccess = false`），将 Cloudflare Access 收入高级设置，保留私钥、密码认证与 Tailscale 预检；实测 Android 16 下 `ssh-ed25519` 主机密钥与客户端私钥支持（如 JSch 需要额外加密提供方则按需引入）。
+- [x] 新增 `sshPort`，贯穿设置页、配置保存与读取、参数校验、TCP 连接和 JSch 握手。三个端口均校验为 1–65535，正确处理 IPv6 字面量的括号去除（连接）与展示（`[ipv6]:port`）。Cloudflare 的 WebSocket 入口保持独立。
+- [x] [HostKeyFingerprint](../engine/src/main/java/pw/barateza/hatch/engine/HostKeyFingerprint.kt) 直接改用 OpenSSH 兼容的 `SHA256:` 加标准 Base64（无末尾填充），不保留旧版 Base64URL 兼容。
+- [x] [HostKeyStore](../engine/src/main/java/pw/barateza/hatch/engine/HostKeyStore.kt) 按传输模式（直连 / Cloudflare）、规范化主机和端口区分端点记录，兼容 IPv6。[HostKeyChallenge](../engine/src/main/java/pw/barateza/hatch/model/TunnelModels.kt) 携带完整端点信息，核对、保存、查询和忘记指纹统一使用同一端点，避免审批期间配置变更导致错绑。密钥变化时拒绝连接，禁止自动替换。
+- [x] 默认采用直连 SSH（`useCloudflareAccess = false`），将 Cloudflare Access 收入高级设置，保留私钥、密码认证与 Tailscale 预检；实测 Android 16 下 `ssh-ed25519` 主机密钥与客户端私钥支持（如 JSch 需要额外加密提供方则按需引入）。
 
 ### 2.2 切网、重连与后台运行
 
