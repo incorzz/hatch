@@ -725,6 +725,7 @@ class RealTunnelEngine(
         val hostKeys = PinnedHostKeyRepository(hostKeyStore, endpoint)
         newSession.hostKeyRepository = hostKeys
         newSession.setConfig("StrictHostKeyChecking", "yes")
+        SshAlgorithms.applyTo(newSession)
         if (cfg.authMode == SshAuthMode.PASSWORD) {
           passwordBytes = cfg.password.toByteArray(Charsets.UTF_8)
           newSession.setPassword(passwordBytes)
@@ -760,6 +761,11 @@ class RealTunnelEngine(
         passwordBytes?.let { Arrays.fill(it, 0.toByte()) }
       }
       ensureCurrent(connectGeneration)
+      log(
+        connectGeneration,
+        LogLevel.INFO,
+        "SSH negotiated: ${SshAlgorithms.formatNegotiated(newSession)}",
+      )
 
       newSession.setServerAliveInterval(currentKeepAliveMs())
       newSession.setServerAliveCountMax(SERVER_ALIVE_COUNT_MAX)

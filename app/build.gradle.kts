@@ -22,8 +22,8 @@ android {
         applicationId = "io.github.h46incon.hatch"
         minSdk = 36
         targetSdk = 37
-        versionCode = 6
-        versionName = "0.4.0"
+        versionCode = 7
+        versionName = "0.4.1"
     }
 
     signingConfigs {
@@ -60,6 +60,7 @@ android {
       resources {
         excludes += "/META-INF/{AL2.0,LGPL2.1}"
         excludes += "/META-INF/DEPENDENCIES"
+        excludes += "/META-INF/versions/9/OSGI-INF/MANIFEST.MF"
       }
     }
 }

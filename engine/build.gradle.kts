@@ -21,6 +21,7 @@ dependencies {
   implementation(libs.androidx.core.ktx)
   implementation(libs.okhttp)
   implementation(libs.jsch)
+  implementation(libs.bouncycastle.prov)
   implementation(libs.kotlinx.coroutines.android)
 
   testImplementation(libs.junit)

@@ -1,7 +1,8 @@
-# JSch uses reflection and optional BouncyCastle providers; keep it intact.
+# JSch loads algorithm classes (including com.jcraft.jsch.bc.*) by name via reflection.
+# Keep com.jcraft.jsch.** intact and let R8 tree-shake org.bouncycastle.** down to the
+# lightweight crypto classes statically referenced by com.jcraft.jsch.bc.*.
 -keep class com.jcraft.jsch.** { *; }
 -dontwarn com.jcraft.jsch.**
--keep class org.bouncycastle.** { *; }
 -dontwarn org.bouncycastle.**
 -dontwarn javax.naming.**
 -dontwarn org.conscrypt.**
