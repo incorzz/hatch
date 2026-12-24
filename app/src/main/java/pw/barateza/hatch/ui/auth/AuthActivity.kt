@@ -4,16 +4,15 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color as AndroidColor
-import android.net.Uri
 import android.net.http.SslError
 import android.os.Bundle
-import android.util.Base64
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
-import android.webkit.WebStorage
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
@@ -61,15 +60,17 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import pw.barateza.hatch.ui.identity.SignalKit
+import pw.barateza.hatch.engine.CloudflareAccess
+import pw.barateza.hatch.engine.Jwt
 import pw.barateza.hatch.theme.HatchTheme
+import pw.barateza.hatch.ui.identity.SignalKit
+import pw.barateza.hatch.ui.web.WebViewProfiles
 
 /**
- * In-app "browser window" for Cloudflare Access.
+ * In-app browser window for Cloudflare Access.
  *
- * Access sets an HttpOnly `CF_Authorization` cookie on the protected hostname;
- * the WebView's CookieManager can read it (page JavaScript cannot), which is how
- * the token is captured without a custom redirect scheme.
+ * Uses its own isolated WebView [WebViewProfiles.AUTH_PROFILE] so capturing and clearing Access
+ * cookies never affects the fullscreen business WebView's session.
  */
 class AuthActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -79,17 +80,17 @@ class AuthActivity : ComponentActivity() {
     val url = intent.getStringExtra(EXTRA_URL)
     val host = intent.getStringExtra(EXTRA_TARGET_HOST)
     if (url.isNullOrBlank() || host.isNullOrBlank()) {
+      setResult(RESULT_CANCELED)
       finish()
       return
     }
-    val parsed = runCatching { Uri.parse(url) }.getOrNull()
-    if (parsed?.scheme != "https" || parsed.host.isNullOrBlank()) {
+    if (!CloudflareAccess.isValidLoginUrl(url, host)) {
+      setResult(RESULT_CANCELED)
       finish()
       return
     }
 
-    // The Access cookie and the identity-provider session must not appear in screenshots or
-    // recents thumbnails.
+    // The Access cookie and identity-provider session must not appear in screenshots or recents.
     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
     WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -120,22 +121,38 @@ class AuthActivity : ComponentActivity() {
   }
 
   private fun clearBrowserState() {
-    runCatching {
-      CookieManager.getInstance().removeAllCookies(null)
-      CookieManager.getInstance().flush()
-      WebStorage.getInstance().deleteAllData()
-    }
+    WebViewProfiles.clearProfileData(WebViewProfiles.AUTH_PROFILE)
   }
 
   companion object {
     const val EXTRA_URL = "url"
     const val EXTRA_TARGET_HOST = "targetHost"
     const val EXTRA_JWT = "jwt"
+    private const val CAPTURE_SKEW_MS = 30_000L
 
     fun intent(context: Context, url: String, targetHost: String): Intent =
       Intent(context, AuthActivity::class.java)
         .putExtra(EXTRA_URL, url)
         .putExtra(EXTRA_TARGET_HOST, targetHost)
+
+    internal fun extractUsableAccessToken(
+      cookieHeader: String?,
+      nowMillis: Long = System.currentTimeMillis(),
+    ): String? {
+      if (cookieHeader.isNullOrBlank()) return null
+      val token =
+        cookieHeader
+          .split(';')
+          .map { it.trim() }
+          .firstOrNull { it.startsWith("CF_Authorization=") }
+          ?.substringAfter('=')
+          ?.trim()
+          ?.takeIf { it.isNotEmpty() }
+          ?: return null
+      if (token.count { it == '.' } != 2) return null
+      if (!Jwt.isUsable(token, nowMillis, CAPTURE_SKEW_MS)) return null
+      return token
+    }
   }
 }
 
@@ -154,22 +171,26 @@ private fun AuthScreen(
   val webView =
     remember {
       WebView(context).apply {
+        WebViewProfiles.attach(this, WebViewProfiles.AUTH_PROFILE)
+        val authCookies = WebViewProfiles.cookieManager(WebViewProfiles.AUTH_PROFILE)
         layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         setBackgroundColor(AndroidColor.WHITE)
         settings.apply {
           javaScriptEnabled = true
           domStorageEnabled = true
-          databaseEnabled = true
           allowFileAccess = false
           allowContentAccess = false
+          @Suppress("DEPRECATION")
           allowFileAccessFromFileURLs = false
+          @Suppress("DEPRECATION")
           allowUniversalAccessFromFileURLs = false
           javaScriptCanOpenWindowsAutomatically = false
           setSupportMultipleWindows(false)
-          userAgentString = userAgentString + " Hatch/0.3"
+          mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+          userAgentString = "$userAgentString Hatch/0.4"
         }
-        CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+        authCookies.setAcceptCookie(true)
+        authCookies.setAcceptThirdPartyCookies(this, true)
         webChromeClient =
           object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -181,9 +202,14 @@ private fun AuthScreen(
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
               request.url.scheme != "https"
 
-            override fun onReceivedSslError(view: WebView?, handler: android.webkit.SslErrorHandler?, error: SslError?) {
+            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
               // Never allow a user to click through a certificate error on an auth screen.
               handler?.cancel()
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+              onClose()
+              return true
             }
           }
         loadUrl(url)
@@ -203,11 +229,11 @@ private fun AuthScreen(
     if (webView.canGoBack()) webView.goBack() else onClose()
   }
 
-  // Poll the cookie jar for the Access session cookie. HttpOnly is fine here:
-  // CookieManager is the browser's own store.
   LaunchedEffect(webView, targetHost) {
+    val authCookies = WebViewProfiles.cookieManager(WebViewProfiles.AUTH_PROFILE)
+    val cookieTarget = CloudflareAccess.endpointOrigin(targetHost) ?: "https://$targetHost/"
     while (isActive && !captured) {
-      val jwt = readAccessCookie(targetHost)
+      val jwt = AuthActivity.extractUsableAccessToken(authCookies.getCookie(cookieTarget))
       if (jwt != null) {
         captured = true
         onCaptured(jwt)
@@ -253,7 +279,6 @@ private fun AuthScreen(
       Icon(Icons.Rounded.Cloud, contentDescription = null, tint = SignalKit.muted.copy(alpha = 0.6f))
     }
 
-    // Thin progress line instead of a Material indicator so it stays quiet.
     Box(Modifier.fillMaxWidth().height(2.dp).background(SignalKit.track)) {
       Box(
         Modifier
@@ -300,34 +325,3 @@ private fun AuthScreen(
     }
   }
 }
-
-private fun readAccessCookie(host: String): String? {
-  val cookies = CookieManager.getInstance().getCookie("https://$host") ?: return null
-  val token =
-    cookies
-      .split(';')
-      .map { it.trim() }
-      .firstOrNull { it.startsWith("CF_Authorization=") }
-      ?.substringAfter('=')
-      ?.trim()
-      ?.takeIf { it.isNotEmpty() }
-      ?: return null
-  if (token.count { it == '.' } != 2) return null
-  val expiry = jwtExpirySeconds(token)
-  if (expiry != null && expiry <= System.currentTimeMillis() / 1000 + 30) return null
-  return token
-}
-
-private fun jwtExpirySeconds(jwt: String): Long? =
-  runCatching {
-    val payload = jwt.split('.').getOrNull(1) ?: return null
-    val decoded =
-      String(
-        Base64.decode(
-          payload.replace('-', '+').replace('_', '/'),
-          Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
-        ),
-        Charsets.UTF_8,
-      )
-    Regex("\"exp\"\\s*:\\s*(\\d+)").find(decoded)?.groupValues?.getOrNull(1)?.toLongOrNull()
-  }.getOrNull()

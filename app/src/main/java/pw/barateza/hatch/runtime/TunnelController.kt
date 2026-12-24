@@ -4,7 +4,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
@@ -22,7 +21,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -47,6 +45,8 @@ import pw.barateza.hatch.ui.TunnelActions
 import pw.barateza.hatch.ui.Variant
 import pw.barateza.hatch.ui.prototype.PrototypeOverrides
 import pw.barateza.hatch.ui.prototype.PrototypeSeed
+import pw.barateza.hatch.ui.web.BusinessOriginPolicy
+import pw.barateza.hatch.ui.web.WebViewProfiles
 import pw.barateza.hatch.runtime.tailscale.TailscaleCheck
 import pw.barateza.hatch.runtime.tailscale.TailscaleHosts
 import pw.barateza.hatch.runtime.tailscale.TailscalePreflight
@@ -72,6 +72,11 @@ class TunnelController(
   private val _variant = MutableStateFlow(settings.variant)
   private val _settingsOpen = MutableStateFlow(false)
   private val _tailscalePrompt = MutableStateFlow<TailscaleCheck?>(null)
+  private val _businessOrigin = MutableStateFlow<String?>(null)
+  private val _businessVisible = MutableStateFlow(false)
+  private val _sessionEpoch = MutableStateFlow(0L)
+  private var autoEnterBusinessOnConnect = false
+  private var lastWebRecoveryAtMillis: Long? = null
   private var pendingConnect: TunnelConfig? = null
   private var preflightJob: Job? = null
   private var settingsLoadJob: Job? = null
@@ -133,17 +138,38 @@ class TunnelController(
   )
 
   val settingsOpen: StateFlow<Boolean> = _settingsOpen.asStateFlow()
+  val businessOrigin: StateFlow<String?> = _businessOrigin.asStateFlow()
+  val businessVisible: StateFlow<Boolean> = _businessVisible.asStateFlow()
+  val sessionEpoch: StateFlow<Long> = _sessionEpoch.asStateFlow()
 
   init {
     scope.launch {
       _config
         .flatMapLatest { engineFor(it).state }
-        .map { it.phase }
-        .distinctUntilChanged()
-        .collect { phase ->
-          if (!_config.value.demoMode && (phase == Phase.IDLE || phase == Phase.ERROR)) {
-            TunnelService.markStopped(appContext)
-            appContext.stopService(Intent(appContext, TunnelService::class.java))
+        .collect { state ->
+          if (_config.value.demoMode) return@collect
+          when (state.phase) {
+            Phase.CONNECTED -> {
+              if (_businessOrigin.value == null && autoEnterBusinessOnConnect) {
+                if (BusinessOriginPolicy.fromBoundLocalUrl(state.localUrl) != null) {
+                  _businessOrigin.value = state.localUrl
+                  _businessVisible.value = true
+                  autoEnterBusinessOnConnect = false
+                }
+              }
+            }
+            Phase.IDLE -> {
+              _businessVisible.value = false
+              _businessOrigin.value = null
+              autoEnterBusinessOnConnect = false
+              TunnelService.markStopped(appContext)
+              appContext.stopService(Intent(appContext, TunnelService::class.java))
+            }
+            Phase.ERROR -> {
+              TunnelService.markStopped(appContext)
+              appContext.stopService(Intent(appContext, TunnelService::class.java))
+            }
+            else -> Unit
           }
         }
     }
@@ -161,7 +187,9 @@ class TunnelController(
     pendingConnect = null
     _tailscalePrompt.value = null
     val previous = _config.value
-    if (previous.demoMode != config.demoMode) {
+    val targetChanged = isTargetChanged(previous, config)
+    if (previous.demoMode != config.demoMode || targetChanged) {
+      closeBusinessSession(clearStorage = targetChanged)
       demoEngine.stop()
       if (!previous.demoMode) realEngine.stop()
       TunnelService.markStopped(appContext)
@@ -205,12 +233,7 @@ class TunnelController(
     val engine = engineFor(config)
     val state = engine.state.value
     if (state.isLive || state.isBusy) {
-      preflightJob?.cancel()
-      pendingConnect = null
-      _tailscalePrompt.value = null
-      engine.stop()
-      TunnelService.markStopped(appContext)
-      appContext.stopService(Intent(appContext, TunnelService::class.java))
+      disconnect()
       return
     }
     if (state.phase == Phase.NEEDS_HOST_KEY) {
@@ -270,6 +293,7 @@ class TunnelController(
   private fun startTunnel(config: TunnelConfig) {
     _tailscalePrompt.value = null
     pendingConnect = null
+    autoEnterBusinessOnConnect = !config.demoMode
     if (!config.demoMode) {
       ContextCompat.startForegroundService(
         appContext,
@@ -328,32 +352,83 @@ class TunnelController(
   }
 
   override fun retryNow() {
-    val engine = activeEngine()
-    engine.stop()
-    scope.launch {
-      delay(150)
-      engine.start(_config.value)
+    val config = _config.value
+    if (!config.demoMode) {
+      ContextCompat.startForegroundService(
+        appContext,
+        Intent(appContext, TunnelService::class.java)
+          .setAction(TunnelService.ACTION_START)
+          .putExtra(TunnelService.EXTRA_LOCAL_PORT, config.localPort)
+          .putExtra(TunnelService.EXTRA_LABEL, config.forwardLabel),
+      )
     }
+    engineFor(config).start(config)
   }
 
   override fun openLocalUrl() {
-    val config = _config.value
-    if (!ui.value.tunnel.isLive) {
+    val liveState = activeEngine().state.value
+    if (!liveState.isLive) {
       Toast.makeText(appContext, "Tunnel is not live yet", Toast.LENGTH_SHORT).show()
       return
     }
-    val target =
-      config.harnessUrl.trim().let { raw ->
-        when {
-          raw.isEmpty() -> config.localUrl
-          raw.startsWith("http://") || raw.startsWith("https://") -> raw
-          else -> "http://$raw"
-        }
-      }
-    runCatching {
-      appContext.startActivity(
-        Intent(Intent.ACTION_VIEW, Uri.parse(target)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-      )
+    if (BusinessOriginPolicy.fromBoundLocalUrl(liveState.localUrl) == null) {
+      Toast.makeText(appContext, "Invalid bound local tunnel address", Toast.LENGTH_SHORT).show()
+      return
+    }
+    _businessOrigin.value = liveState.localUrl
+    _businessVisible.value = true
+  }
+
+  fun hideBusinessView() {
+    _businessVisible.value = false
+  }
+
+  fun disconnect() {
+    preflightJob?.cancel()
+    pendingConnect = null
+    _tailscalePrompt.value = null
+    autoEnterBusinessOnConnect = false
+    closeBusinessSession(clearStorage = false)
+    activeEngine().stop()
+    TunnelService.markStopped(appContext)
+    appContext.stopService(Intent(appContext, TunnelService::class.java))
+  }
+
+  fun logout() {
+    preflightJob?.cancel()
+    pendingConnect = null
+    _tailscalePrompt.value = null
+    autoEnterBusinessOnConnect = false
+    closeBusinessSession(clearStorage = true)
+    activeEngine().stop()
+    TunnelService.markStopped(appContext)
+    appContext.stopService(Intent(appContext, TunnelService::class.java))
+    Toast.makeText(appContext, "Signed out and cleared local web session", Toast.LENGTH_SHORT).show()
+  }
+
+  fun onBusinessSessionExpired() {
+    closeBusinessSession(clearStorage = true)
+    Toast.makeText(appContext, "Session expired — sign in again", Toast.LENGTH_SHORT).show()
+  }
+
+  fun onWebRecoveryNotified(notifiedAtMillis: Long) {
+    lastWebRecoveryAtMillis = notifiedAtMillis
+  }
+
+  fun cancelCloudflareAuth() {
+    if (realEngine.state.value.phase == Phase.NEEDS_AUTH) {
+      realEngine.stop()
+      TunnelService.markStopped(appContext)
+      appContext.stopService(Intent(appContext, TunnelService::class.java))
+    }
+  }
+
+  private fun closeBusinessSession(clearStorage: Boolean) {
+    _businessVisible.value = false
+    _businessOrigin.value = null
+    _sessionEpoch.value += 1L
+    if (clearStorage) {
+      WebViewProfiles.clearBusinessSession()
     }
   }
 
@@ -379,7 +454,8 @@ class TunnelController(
       appendLine("quality: ${state.tunnel.quality} · rtt=${state.tunnel.metrics.rttMs}ms · jitter=${state.tunnel.metrics.jitterMs}ms")
       state.tunnel.metrics.lastSwitchTriggerMs?.let { triggerMs ->
         val ready = state.tunnel.metrics.lastSwitchReadyMs?.let { "${it}ms" } ?: "pending"
-        appendLine("last switch: trigger=${triggerMs}ms · ssh_ready=$ready")
+        val webSynced = lastWebRecoveryAtMillis?.let { "yes" } ?: "n/a"
+        appendLine("last switch: trigger=${triggerMs}ms · ssh_ready=$ready · web_notified=$webSynced")
       }
       appendLine("endpoint: ${state.config.hostEndpoint.securityLabel} as ${state.config.sshUser}")
       appendLine("forward: ${state.config.forwardLabel}")
@@ -421,6 +497,8 @@ class TunnelController(
   }
 
   fun stopTunnelFromService() {
+    autoEnterBusinessOnConnect = false
+    closeBusinessSession(clearStorage = false)
     activeEngine().stop()
     TunnelService.markStopped(appContext)
     appContext.stopService(Intent(appContext, TunnelService::class.java))
@@ -468,4 +546,13 @@ class TunnelController(
   }
 
   fun currentConfig(): TunnelConfig = _config.value
+
+  companion object {
+    internal fun isTargetChanged(previous: TunnelConfig, updated: TunnelConfig): Boolean =
+      previous.hostEndpoint != updated.hostEndpoint ||
+        previous.localPort != updated.localPort ||
+        HostEndpoint.normalizeHost(previous.remoteHost) != HostEndpoint.normalizeHost(updated.remoteHost) ||
+        previous.remotePort != updated.remotePort ||
+        previous.useCloudflareAccess != updated.useCloudflareAccess
+  }
 }

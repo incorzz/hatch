@@ -37,17 +37,20 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import pw.barateza.hatch.BuildConfig
+import pw.barateza.hatch.engine.CloudflareAccess
 import pw.barateza.hatch.model.Phase
 import pw.barateza.hatch.runtime.TunnelController
 import pw.barateza.hatch.theme.HatchPalette
 import pw.barateza.hatch.theme.HatchTheme
 import pw.barateza.hatch.ui.auth.AuthActivity
 import pw.barateza.hatch.ui.common.rememberReduceMotion
+import pw.barateza.hatch.ui.identity.SignalIdentity
 import pw.barateza.hatch.ui.prototype.PrototypeOverrides
 import pw.barateza.hatch.ui.security.HostKeyDialog
 import pw.barateza.hatch.ui.security.TailscaleDialog
 import pw.barateza.hatch.ui.settings.SettingsScreen
-import pw.barateza.hatch.ui.identity.SignalIdentity
+import pw.barateza.hatch.ui.web.BusinessOriginPolicy
+import pw.barateza.hatch.ui.web.BusinessWebViewScreen
 
 @Composable
 fun HatchRoot(
@@ -61,6 +64,11 @@ fun HatchRoot(
 
   val ui by controller.ui.collectAsStateWithLifecycle()
   val settingsOpen by controller.settingsOpen.collectAsStateWithLifecycle()
+  val businessVisible by controller.businessVisible.collectAsStateWithLifecycle()
+  val businessOrigin by controller.businessOrigin.collectAsStateWithLifecycle()
+  val sessionEpoch by controller.sessionEpoch.collectAsStateWithLifecycle()
+  val businessPolicy = remember(businessOrigin) { businessOrigin?.let(BusinessOriginPolicy::fromBoundLocalUrl) }
+  val showBusinessPage = businessVisible && businessPolicy != null
   val context = LocalContext.current
 
   val reduceMotion = rememberReduceMotion()
@@ -92,8 +100,10 @@ fun HatchRoot(
     @Suppress("DEPRECATION")
     activity.window.statusBarColor = android.graphics.Color.TRANSPARENT
     activity.window.navigationBarDividerColor = android.graphics.Color.TRANSPARENT
-    // The settings sheet contains the SSH key, passphrase and harness token URL.
-    if (settingsOpen) {
+    // Protect sensitive surfaces (Settings secrets and the live business WebView) from
+    // screenshots and recents thumbnails.
+    val requireSecure = settingsOpen || showBusinessPage
+    if (requireSecure) {
       activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     } else {
       activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -104,6 +114,8 @@ fun HatchRoot(
     rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
       if (result.resultCode == Activity.RESULT_OK) {
         result.data?.getStringExtra(AuthActivity.EXTRA_JWT)?.let(controller::onAccessToken)
+      } else {
+        controller.cancelCloudflareAuth()
       }
     }
 
@@ -131,7 +143,9 @@ fun HatchRoot(
   var launchedFor by remember { mutableStateOf<String?>(null) }
   LaunchedEffect(ui.tunnel.authUrl, ui.isDemo) {
     val url = ui.tunnel.authUrl
-    if (!ui.isDemo && url != null && launchedFor != url) {
+    if (url == null) {
+      launchedFor = null
+    } else if (!ui.isDemo && launchedFor != url) {
       launchedFor = url
       authLauncher.launch(AuthActivity.intent(context, url, ui.config.host))
     }
@@ -142,8 +156,12 @@ fun HatchRoot(
     remember(controller, authLauncher) {
       object : TunnelActions by controller {
         override fun reauthenticate() {
-          val url = latestUi.tunnel.authUrl ?: "https://${latestUi.config.host}/"
-          authLauncher.launch(AuthActivity.intent(context, url, latestUi.config.host))
+          val url = latestUi.tunnel.authUrl
+          if (url != null && CloudflareAccess.isValidLoginUrl(url, latestUi.config.host)) {
+            authLauncher.launch(AuthActivity.intent(context, url, latestUi.config.host))
+          } else {
+            controller.reauthenticate()
+          }
         }
       }
     }
@@ -156,8 +174,27 @@ fun HatchRoot(
         modifier =
           Modifier
             .fillMaxSize()
-            .then(if (settingsOpen) Modifier.clearAndSetSemantics {} else Modifier),
+            .then(if (settingsOpen || showBusinessPage) Modifier.clearAndSetSemantics {} else Modifier),
       )
+
+      if (businessVisible && businessPolicy != null) {
+        BusinessWebViewScreen(
+          policy = businessPolicy,
+          sessionEpoch = sessionEpoch,
+          tunnelState = ui.tunnel,
+          onBackToStatus = controller::hideBusinessView,
+          onOpenSettings = controller::openSettingsInternal,
+          onRetryTunnel = controller::retryNow,
+          onDisconnect = controller::disconnect,
+          onLogout = controller::logout,
+          onSessionExpired = controller::onBusinessSessionExpired,
+          onWebRecoveryNotified = controller::onWebRecoveryNotified,
+          modifier =
+            Modifier
+              .fillMaxSize()
+              .then(if (settingsOpen) Modifier.clearAndSetSemantics {} else Modifier),
+        )
+      }
 
       AnimatedVisibility(
         visible = settingsOpen,

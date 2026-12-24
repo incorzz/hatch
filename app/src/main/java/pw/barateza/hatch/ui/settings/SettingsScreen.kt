@@ -154,7 +154,7 @@ fun SettingsScreen(
               letterSpacing = (-1).sp,
             )
             Text(
-              "Changes apply on next connect",
+              "Target changes disconnect and clear the active web session",
               color = SignalKit.muted,
               fontFamily = SignalKit.sans,
               fontSize = 12.sp,
@@ -232,25 +232,7 @@ fun SettingsScreen(
           Spacer(Modifier.weight(1f))
         }
         Text(
-          "Binds 127.0.0.1:$localPort only. Open http://127.0.0.1:$localPort while the tunnel is live.",
-          color = SignalKit.muted,
-          fontFamily = SignalKit.sans,
-          fontSize = 10.5.sp,
-          lineHeight = 15.sp,
-        )
-
-        Section("HARNESS")
-        Field(
-          label = "Harness token URL (optional)",
-          value = draft.harnessUrl,
-          onChange = { draft = draft.copy(harnessUrl = it.trim()) },
-          placeholder = "http://127.0.0.1:3080/?token=…",
-          keyboardType = KeyboardType.Uri,
-        )
-        Text(
-          "When set, OPEN IN BROWSER opens this URL. dsh web prints a fresh token at startup; " +
-            "the login cookie lasts 30 days, after which a new token URL is needed. Stored " +
-            "encrypted with an Android Keystore key.",
+          "Binds 127.0.0.1:$localPort only. Hatch opens the forwarded service inside its fullscreen in-app WebView.",
           color = SignalKit.muted,
           fontFamily = SignalKit.sans,
           fontSize = 10.5.sp,

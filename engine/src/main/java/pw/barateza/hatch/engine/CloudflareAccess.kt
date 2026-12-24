@@ -36,6 +36,9 @@ object CloudflareAccess {
     return runCatching { "https://$cleaned/".toHttpUrlOrNull() }.getOrNull()
   }
 
+  /** String origin helper so modules without a direct OkHttp compile dependency can query cookies. */
+  fun endpointOrigin(host: String): String? = endpointUrl(host)?.toString()
+
   /**
    * The origin used for the WebSocket upgrade. OkHttp's [HttpUrl] only understands
    * http/https — `toHttpUrlOrNull("wss://…")` returns null, a bug that previously surfaced as
@@ -82,9 +85,9 @@ object CloudflareAccess {
       val location = response.header("Location")
       if (response.code in 300..399) {
         val resolved =
-          location?.let { response.request.url.resolve(it) }?.toString()
+          location?.let { response.request.url.resolve(it) }
             ?: throw IOException("Cloudflare Access redirect without a usable Location header")
-        if (isLoginUrl(resolved)) return resolved
+        if (isValidLoginUrl(resolved, host)) return resolved.toString()
         throw IOException("Unexpected redirect from $host: HTTP ${response.code} -> $resolved")
       }
       if (response.code == 200) {
@@ -138,8 +141,25 @@ object CloudflareAccess {
     return duct
   }
 
-  private fun isLoginUrl(url: String): Boolean {
-    val lower = url.lowercase(Locale.ROOT)
-    return lower.contains("cloudflareaccess.com") || lower.contains("/cdn-cgi/access/")
+  /**
+   * Validates that a Cloudflare Access login entry URL uses HTTPS and either belongs to a real
+   * `cloudflareaccess.com` domain boundary or points to `/cdn-cgi/access/` on [targetHost].
+   */
+  fun isValidLoginUrl(url: String, targetHost: String): Boolean {
+    val parsed = url.trim().toHttpUrlOrNull() ?: return false
+    return isValidLoginUrl(parsed, targetHost)
+  }
+
+  fun isValidLoginUrl(resolvedUrl: HttpUrl, targetHost: String): Boolean {
+    if (resolvedUrl.scheme != "https") return false
+    val host = resolvedUrl.host.lowercase(Locale.ROOT)
+    val isCloudflareAccessHost =
+      host == "cloudflareaccess.com" || host.endsWith(".cloudflareaccess.com")
+    val expectedTargetHost = endpointUrl(targetHost)?.host?.lowercase(Locale.ROOT)
+    val isTargetAccessPath =
+      expectedTargetHost != null &&
+        host == expectedTargetHost &&
+        resolvedUrl.encodedPath.startsWith("/cdn-cgi/access/")
+    return isCloudflareAccessHost || isTargetAccessPath
   }
 }

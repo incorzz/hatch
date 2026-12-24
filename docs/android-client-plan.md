@@ -58,10 +58,10 @@
   - **空闲 / 锁定页**：冷启动自动建隧道并触发认证；取消验证、认证失败或主动断开后停留在本页，提供重试、设置和断开入口，不循环弹窗。
   - **设置页密钥区**：支持一键生成本机业务签名密钥、展示并复制公钥与 `keyId`、以及手动重建密钥（替换前提示需同步更新服务端公钥）。
   - **全屏业务页**：替代 [TunnelController](../app/src/main/java/pw/barateza/hatch/runtime/TunnelController.kt) 的外部浏览器入口，提供不与系统边缘返回手势冲突的返回、设置、断开与退出登录入口，并在切网时于顶部叠加原生重连提示条。
-- [ ] 统一管理 `MainActivity` 的 `FLAG_SECURE`（覆盖设置页与业务页，修复 [HatchRoot](../app/src/main/java/pw/barateza/hatch/ui/HatchRoot.kt) 在关闭设置页时无条件清除 `FLAG_SECURE` 的问题）。
-- [ ] 只使用当前真实隧道已绑定的地址，避免 [TunnelController](../app/src/main/java/pw/barateza/hatch/runtime/TunnelController.kt) 用最新配置覆盖运行中连接的地址，不再直接加载任意 `harnessUrl`。更改目标配置（主机、端口、转发目标或接入模式）并保存时，立即停用旧业务页、断开旧隧道，并清理业务 Profile 的 Cookie、`WebStorage`、HTTP 缓存与历史栈后再建立新连接（同步调整设置页文案）。
-- [ ] 采用回环 HTTP 时，在 [AndroidManifest.xml](../app/src/main/AndroidManifest.xml) 挂载[网络安全配置](https://developer.android.com/privacy-and-security/security-config)，默认禁止明文，仅为 `127.0.0.1` 配置例外。WebView 严格限制协议、主机与实际绑定端口，阻止外部跳转和第三方资源来源；关闭第三方 Cookie、文件/内容提供方访问、文件跨域访问和多窗口能力，不忽略 TLS 错误。
-- [ ] **极简原生 ↔ 网页联动（不添加通用 JavaScript 原生桥）**：
+- [x] 统一管理 `MainActivity` 的 `FLAG_SECURE`（覆盖设置页与业务页，修复 [HatchRoot](../app/src/main/java/pw/barateza/hatch/ui/HatchRoot.kt) 在关闭设置页时无条件清除 `FLAG_SECURE` 的问题）。
+- [x] 只使用当前真实隧道已绑定的地址，避免 [TunnelController](../app/src/main/java/pw/barateza/hatch/runtime/TunnelController.kt) 用最新配置覆盖运行中连接的地址，不再直接加载任意 `harnessUrl`。更改目标配置（主机、端口、转发目标或接入模式）并保存时，立即停用旧业务页、断开旧隧道，并清理业务 Profile 的 Cookie、`WebStorage`、HTTP 缓存与历史栈后再建立新连接（同步调整设置页文案）。
+- [x] 采用回环 HTTP 时，在 [AndroidManifest.xml](../app/src/main/AndroidManifest.xml) 挂载[网络安全配置](https://developer.android.com/privacy-and-security/security-config)，默认禁止明文，仅为 `127.0.0.1` 配置例外。WebView 严格限制协议、主机与实际绑定端口，阻止外部跳转和第三方资源来源；关闭第三方 Cookie、文件/内容提供方访问、文件跨域访问和多窗口能力，不忽略 TLS 错误。
+- [x] **极简原生 ↔ 网页联动（不添加通用 JavaScript 原生桥）**：
   - 网页 → 原生：业务会话过期（401）或用户在网页内退出登录时，网页顶级跳转至约定路径（如 `/auth/login`），由 `shouldOverrideUrlLoading` 拦截并切回原生锁定页。
   - 原生 → 网页：切网期间保留 WebView 实例（妥善处理屏幕旋转、分屏、字体缩放等配置变更，防止 Activity 重建销毁页面丢失输入）；隧道恢复后原生单向派发 `window.dispatchEvent(new Event('hatch-reconnected'))`，由网页重建 WebSocket 并同步数据，禁止自动重放写请求。
 
@@ -76,8 +76,8 @@
 
 ### 2.5 兼容、隐私与清理
 
-- [ ] 保留 Cloudflare Access 时，解析登录入口 URL，要求 HTTPS 并严格核对 Cloudflare Access 域名边界或目标主机上的 `/cdn-cgi/access/` 路径。统一复用引擎的 `Jwt.isUsable` 判断有效期，移除 [AuthActivity](../app/src/main/java/pw/barateza/hatch/ui/auth/AuthActivity.kt) 中重复的正则解码；修复用户在 `AuthActivity` 取消登录（`RESULT_CANCELED`）后引擎长期卡在 `NEEDS_AUTH` 与前台服务不退出的问题。
-- [ ] 使用 `androidx.webkit` 的 [WebView 多配置文件](https://developer.android.com/reference/androidx/webkit/Profile) 将 `AuthActivity` 与业务页的 Cookie、WebStorage 彻底隔离；`AuthActivity` 清理状态时仅清理其专属 Profile，并在调用 `deleteProfile` 前先销毁对应 WebView。
+- [x] 保留 Cloudflare Access 时，解析登录入口 URL，要求 HTTPS 并严格核对 Cloudflare Access 域名边界或目标主机上的 `/cdn-cgi/access/` 路径。统一复用引擎的 `Jwt.isUsable` 判断有效期，移除 [AuthActivity](../app/src/main/java/pw/barateza/hatch/ui/auth/AuthActivity.kt) 中重复的正则解码；修复用户在 `AuthActivity` 取消登录（`RESULT_CANCELED`）后引擎长期卡在 `NEEDS_AUTH` 与前台服务不退出的问题。
+- [x] 使用 `androidx.webkit` 的 [WebView 多配置文件](https://developer.android.com/reference/androidx/webkit/Profile) 将 `AuthActivity` 与业务页的 Cookie、WebStorage 彻底隔离；`AuthActivity` 清理状态时仅清理其专属 Profile，并在调用 `deleteProfile` 前先销毁对应 WebView。
 - [ ] 为 `TunnelConfig` 覆盖脱敏 `toString()`，遮蔽私钥、口令、密码和带凭证 URL。传给 JSch 的临时凭据字节数组在使用完毕后清零。诊断信息与日志不记录挑战签名、Cookie 或令牌。
 - [ ] 保留 `allowBackup=false`，在 [data_extraction_rules.xml](../app/src/main/res/xml/data_extraction_rules.xml) 的 `<cloud-backup>` 与 `<device-transfer>` 中对 `root`、`file`、`database`、`sharedpref`、`external` 全部排除 `.` 并在 Manifest 挂载，完整覆盖所有配置、主机指纹、凭据与 WebView `app_webview/` 会话数据。实现时同步更新 [威胁模型](threat-model.md) 和 [隐私说明](privacy.md)。
 
