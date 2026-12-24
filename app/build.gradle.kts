@@ -19,7 +19,7 @@ android {
     namespace = "pw.barateza.hatch"
     compileSdk = 37
     defaultConfig {
-        applicationId = "pw.barateza.hatch"
+        applicationId = "io.github.h46incon.hatch"
         minSdk = 36
         targetSdk = 37
         versionCode = 6

@@ -13,6 +13,7 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.edit
+import pw.barateza.hatch.BuildConfig
 import pw.barateza.hatch.MainActivity
 import pw.barateza.hatch.R
 import pw.barateza.hatch.runtime.HatchRuntime
@@ -160,8 +161,8 @@ class TunnelService : Service() {
   }
 
   companion object {
-    const val ACTION_START = "pw.barateza.hatch.START"
-    const val ACTION_STOP = "pw.barateza.hatch.STOP"
+    const val ACTION_START = "${BuildConfig.APPLICATION_ID}.START"
+    const val ACTION_STOP = "${BuildConfig.APPLICATION_ID}.STOP"
     const val EXTRA_LABEL = "label"
     const val EXTRA_LOCAL_PORT = "localPort"
     private const val CHANNEL_ID = "hatch.tunnel.v2"

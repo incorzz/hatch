@@ -75,5 +75,5 @@ object Fmt {
       Quality.OFFLINE, Quality.UNKNOWN -> 0
     }
 
-  fun shortHost(host: String): String = host.removeSuffix(".barateza.pw")
+  fun shortHost(host: String): String = host.trim()
 }
