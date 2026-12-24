@@ -20,7 +20,7 @@ android {
     compileSdk = 37
     defaultConfig {
         applicationId = "pw.barateza.hatch"
-        minSdk = 26
+        minSdk = 36
         targetSdk = 37
         versionCode = 6
         versionName = "0.4.0"
@@ -64,10 +64,6 @@ android {
     }
 }
 
-kotlin {
-    jvmToolchain(17)
-}
-
 dependencies {
   val composeBom = platform(libs.androidx.compose.bom)
   implementation(composeBom)
@@ -79,6 +75,10 @@ dependencies {
   implementation(libs.androidx.core.ktx)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.activity.compose)
+  implementation(libs.androidx.fragment.ktx)
+  implementation(libs.androidx.biometric)
+  implementation(libs.androidx.webkit)
+  implementation(libs.kotlinx.serialization.json)
 
   // Arch Components
   implementation(libs.androidx.lifecycle.runtime.compose)

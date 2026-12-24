@@ -96,10 +96,8 @@ class AuthActivity : ComponentActivity() {
       isAppearanceLightStatusBars = false
       isAppearanceLightNavigationBars = false
     }
-    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-      window.isStatusBarContrastEnforced = false
-      window.isNavigationBarContrastEnforced = false
-    }
+    window.isStatusBarContrastEnforced = false
+    window.isNavigationBarContrastEnforced = false
 
     setContent {
       HatchTheme(darkTheme = true) {

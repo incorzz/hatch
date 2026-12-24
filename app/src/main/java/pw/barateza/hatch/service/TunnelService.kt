@@ -8,7 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
@@ -80,13 +79,12 @@ class TunnelService : Service() {
   }
 
   private fun startForegroundCompat(label: String) {
-    val type =
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-      } else {
-        0
-      }
-    ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(label), type)
+    ServiceCompat.startForeground(
+      this,
+      NOTIFICATION_ID,
+      buildNotification(label),
+      ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+    )
   }
 
   private fun buildNotification(label: String): Notification {

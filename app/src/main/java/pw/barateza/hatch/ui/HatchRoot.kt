@@ -3,7 +3,6 @@ package pw.barateza.hatch.ui
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
-import android.os.Build
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -86,17 +85,13 @@ fun HatchRoot(
     val bars = WindowCompat.getInsetsController(activity.window, rootView)
     bars.isAppearanceLightStatusBars = false
     bars.isAppearanceLightNavigationBars = false
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      activity.window.isStatusBarContrastEnforced = false
-      activity.window.isNavigationBarContrastEnforced = false
-    }
+    activity.window.isStatusBarContrastEnforced = false
+    activity.window.isNavigationBarContrastEnforced = false
     @Suppress("DEPRECATION")
     activity.window.navigationBarColor = android.graphics.Color.TRANSPARENT
     @Suppress("DEPRECATION")
     activity.window.statusBarColor = android.graphics.Color.TRANSPARENT
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      activity.window.navigationBarDividerColor = android.graphics.Color.TRANSPARENT
-    }
+    activity.window.navigationBarDividerColor = android.graphics.Color.TRANSPARENT
     // The settings sheet contains the SSH key, passphrase and harness token URL.
     if (settingsOpen) {
       activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -123,8 +118,7 @@ fun HatchRoot(
   var askedNotifications by remember { mutableStateOf(false) }
   LaunchedEffect(ui.tunnel.phase, ui.isDemo) {
     val needsPermission =
-      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+      ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
         PackageManager.PERMISSION_GRANTED
     if (!ui.isDemo && !askedNotifications && needsPermission && ui.tunnel.phase == Phase.CHECKING) {
       askedNotifications = true

@@ -52,7 +52,7 @@ runtime changes after 0.3.0 are listed under [0.4.0](CHANGELOG.md#040--2026-10-2
 
 ## Requirements
 
-- Android 8.0 (API 26) or newer.
+- Android 16 (API 36) or newer.
 - An SSH server. For the default forward, a service listening on `127.0.0.1:3080` on that server.
 - For Cloudflare Access: the hostname must be proxied by Cloudflare, published as an Access
   application, and reachable with the WebSocket SSH transport used by `cloudflared access ssh`.
@@ -116,8 +116,7 @@ not be recognized from the hostname alone.
 
 ## Security model
 
-- Credentials and tokens are encrypted at rest with a non-exportable Android Keystore key; the
-  0.2 plaintext layout is migrated and removed.
+- Credentials and tokens are encrypted at rest with a non-exportable Android Keystore key.
 - SSH host keys are trust-on-first-use pinned. A mismatch is fatal and never auto-retried.
 - The auth WebView is HTTPS-only and `FLAG_SECURE` covers Settings and sign-in so secrets cannot
   be captured by screenshots or the recents thumbnail.
@@ -132,7 +131,7 @@ the data-handling summary is in [`docs/privacy.md`](docs/privacy.md).
 
 ## Build and test
 
-Toolchain: JDK 21, Android SDK 37, Gradle wrapper 9.3.1, AGP 9.1.0, minSdk 26, targetSdk 37.
+Toolchain: JDK 25, Android SDK 37, Gradle wrapper 9.3.1, AGP 9.1.0, minSdk 36, targetSdk 37.
 
 ```bash
 ./gradlew :app:testDebugUnitTest :engine:testDebugUnitTest

@@ -11,17 +11,12 @@ import pw.barateza.hatch.ui.Variant
  * Persistence for Hatch settings.
  *
  * Non-secret settings live in plain preferences. The SSH key, passphrase, password and harness
- * token URL live in [SecretStore] (Android Keystore AES-GCM). Values from the 0.2 prototype are
- * migrated on first construction and removed from the legacy plaintext preferences.
+ * token URL live in [SecretStore] (Android Keystore AES-GCM).
  */
 class SettingsStore(context: Context) {
   private val appContext = context.applicationContext
   private val prefs = appContext.getSharedPreferences("hatch.settings.v1", Context.MODE_PRIVATE)
   private val secrets = SecretStore(appContext, "hatch.secrets.v1")
-
-  init {
-    migrateLegacySecrets()
-  }
 
   var config: TunnelConfig
     get() =
@@ -46,12 +41,6 @@ class SettingsStore(context: Context) {
         putFloat("jitter", value.jitter)
         putInt("keepAliveSeconds", value.keepAliveSeconds)
         putBoolean("adaptive", value.adaptive)
-        // Remove plaintext remnants even if a user downgraded and re-upgraded.
-        remove("privateKey")
-        remove("keyPassphrase")
-        remove("password")
-        remove("harnessUrl")
-        remove("acceptAnyHostKey")
       }
       secrets.put(KEY_PRIVATE_KEY, value.privateKey)
       secrets.put(KEY_PASSPHRASE, value.keyPassphrase)
@@ -105,26 +94,6 @@ class SettingsStore(context: Context) {
   var variant: Variant
     get() = runCatching { Variant.valueOf(prefs.getString("variant", Variant.TACTILE.name)!!) }.getOrDefault(Variant.TACTILE)
     set(value) = prefs.edit { putString("variant", value.name) }
-
-  private fun migrateLegacySecrets() {
-    // 0.2 stored these four values in the settings preference file in clear text.
-    val legacy =
-      mapOf(
-        "privateKey" to KEY_PRIVATE_KEY,
-        "keyPassphrase" to KEY_PASSPHRASE,
-        "password" to KEY_PASSWORD,
-        "harnessUrl" to KEY_HARNESS_URL,
-      )
-    var changed = false
-    for ((legacyKey, secretKey) in legacy) {
-      val plaintext = prefs.getString(legacyKey, null) ?: continue
-      if (plaintext.isNotEmpty()) secrets.put(secretKey, plaintext)
-      // commit() so a crash cannot leave a plaintext credential behind after migration.
-      prefs.edit().remove(legacyKey).commit()
-      changed = true
-    }
-    if (changed) prefs.edit().remove("acceptAnyHostKey").commit()
-  }
 
   private companion object {
     const val KEY_PRIVATE_KEY = "privateKey"
