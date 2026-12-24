@@ -31,10 +31,10 @@ class HttpBusinessAuthClient(
       val text = response.body.string()
       if (!response.isSuccessful) {
         val reason = BusinessAuthJson.extractErrorMessage(text) ?: "HTTP ${response.code}"
-        throw AuthHttpException(response.code, "Challenge rejected: $reason")
+        throw AuthHttpException(response.code, "服务器拒绝了登录质询请求：$reason")
       }
       return BusinessAuthJson.parseChallenge(text)
-        ?: throw IOException("Malformed /auth/challenge response from business backend")
+        ?: throw IOException("业务服务器返回的 /auth/challenge 响应格式无效")
     }
   }
 
@@ -68,7 +68,7 @@ class HttpBusinessAuthClient(
       if (cookies.isEmpty()) {
         return AuthVerifyResult.Rejected(
           response.code,
-          "Server verified signature but did not return a Set-Cookie session header",
+          "服务器已验证签名，但未通过 Set-Cookie 返回会话信息",
         )
       }
       return AuthVerifyResult.Success(cookies)
@@ -111,9 +111,9 @@ class HttpBusinessAuthClient(
     internal fun validatedLoopbackBase(originUrl: String): String {
       val parsed =
         originUrl.trim().trimEnd('/').toHttpUrlOrNull()
-          ?: throw IllegalArgumentException("Invalid auth origin URL")
+          ?: throw IllegalArgumentException("认证服务 URL 无效")
       require(parsed.scheme == "http" && parsed.host == "127.0.0.1" && parsed.port in 1..65535) {
-        "Auth client only permits loopback http://127.0.0.1:<port> origins"
+        "认证服务仅允许使用本地回环地址 http://127.0.0.1:<port>"
       }
       return "http://127.0.0.1:${parsed.port}"
     }

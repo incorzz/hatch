@@ -1,11 +1,8 @@
 package pw.barateza.hatch.ui.security
 
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -18,8 +15,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import pw.barateza.hatch.model.HostKeyChallenge
-import pw.barateza.hatch.runtime.tailscale.TailscaleCheck
-import pw.barateza.hatch.runtime.tailscale.TailscaleState
 import pw.barateza.hatch.ui.identity.SignalKit
 
 /**
@@ -34,6 +29,7 @@ fun HostKeyDialog(
   challenge: HostKeyChallenge,
   onTrust: () -> Unit,
   onCancel: () -> Unit,
+  profileName: String? = null,
 ) {
   AlertDialog(
     onDismissRequest = onCancel,
@@ -43,7 +39,7 @@ fun HostKeyDialog(
     textContentColor = SignalKit.body,
     title = {
       Text(
-        "New host key",
+        "确认 SSH 主机密钥",
         fontFamily = SignalKit.sans,
         fontWeight = FontWeight.SemiBold,
         fontSize = 22.sp,
@@ -54,12 +50,21 @@ fun HostKeyDialog(
     text = {
       Column {
         Text(
-          "Hatch has not seen this host before. Compare the fingerprint with the server before trusting it.",
+          "首次连接此主机。请先核对服务器上的密钥指纹，确认一致后再信任。",
           fontFamily = SignalKit.sans,
           fontSize = 13.5.sp,
           lineHeight = 19.sp,
           color = SignalKit.body,
         )
+        if (!profileName.isNullOrBlank()) {
+          Spacer(Modifier.height(10.dp))
+          Text(
+            "配置 · $profileName",
+            fontFamily = SignalKit.sans,
+            fontSize = 12.sp,
+            color = SignalKit.accent,
+          )
+        }
         Spacer(Modifier.height(14.dp))
         Text(
           challenge.endpoint.securityLabel,
@@ -78,7 +83,7 @@ fun HostKeyDialog(
         )
         Spacer(Modifier.height(12.dp))
         Text(
-          "On the server: ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub",
+          "在服务器上执行：\nssh-keygen -lf /etc/ssh/ssh_host_*_key.pub",
           fontFamily = SignalKit.sans,
           fontSize = 11.sp,
           lineHeight = 16.sp,
@@ -97,7 +102,7 @@ fun HostKeyDialog(
           ),
       ) {
         Text(
-          "TRUST AND CONNECT",
+          "信任并连接",
           fontFamily = SignalKit.sans,
           fontSize = 12.sp,
           fontWeight = FontWeight.SemiBold,
@@ -110,101 +115,7 @@ fun HostKeyDialog(
         onClick = onCancel,
         colors = ButtonDefaults.textButtonColors(contentColor = SignalKit.muted),
       ) {
-        Text("CANCEL", fontFamily = SignalKit.sans, fontSize = 12.sp, letterSpacing = 0.6.sp)
-      }
-    },
-  )
-}
-
-/** Warn before spending a Tailscale-host connection attempt when the tailnet looks offline. */
-@Composable
-fun TailscaleDialog(
-  check: TailscaleCheck,
-  onOpenTailscale: () -> Unit,
-  onConnectAnyway: () -> Unit,
-  onDismiss: () -> Unit,
-) {
-  val title =
-    when (check.state) {
-      TailscaleState.APP_MISSING -> "Tailscale is not installed"
-      TailscaleState.VPN_OFF -> "Tailscale is off"
-      TailscaleState.DNS_FAILED -> "Tailscale can't see this host"
-      TailscaleState.OTHER_VPN -> "A VPN is active"
-      else -> "Check Tailscale"
-    }
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    shape = RoundedCornerShape(2.dp),
-    containerColor = SignalKit.field,
-    titleContentColor = SignalKit.paper,
-    textContentColor = SignalKit.body,
-    title = {
-      Text(
-        title,
-        fontFamily = SignalKit.sans,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 22.sp,
-        letterSpacing = (-0.3).sp,
-        color = SignalKit.paper,
-      )
-    },
-    text = {
-      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-          check.message,
-          fontFamily = SignalKit.sans,
-          fontSize = 13.5.sp,
-          lineHeight = 19.sp,
-          color = SignalKit.body,
-        )
-        Text(
-          check.host,
-          fontFamily = SignalKit.sans,
-          fontWeight = FontWeight.Medium,
-          fontSize = 13.sp,
-          color = SignalKit.paper.copy(alpha = 0.86f),
-        )
-      }
-    },
-    confirmButton = {
-      Button(
-        onClick = onConnectAnyway,
-        shape = RoundedCornerShape(0.dp),
-        colors =
-          ButtonDefaults.buttonColors(
-            containerColor = SignalKit.paper,
-            contentColor = SignalKit.onPaper,
-          ),
-      ) {
-        Text(
-          "CONNECT ANYWAY",
-          fontFamily = SignalKit.sans,
-          fontSize = 12.sp,
-          fontWeight = FontWeight.SemiBold,
-          letterSpacing = 0.6.sp,
-        )
-      }
-    },
-    dismissButton = {
-      Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        TextButton(
-          onClick = onOpenTailscale,
-          colors = ButtonDefaults.textButtonColors(contentColor = SignalKit.amber),
-        ) {
-          Text(
-            if (check.state == TailscaleState.APP_MISSING) "GET TAILSCALE" else "OPEN TAILSCALE",
-            fontFamily = SignalKit.sans,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.6.sp,
-          )
-        }
-        TextButton(
-          onClick = onDismiss,
-          colors = ButtonDefaults.textButtonColors(contentColor = SignalKit.muted),
-        ) {
-          Text("CANCEL", fontFamily = SignalKit.sans, fontSize = 12.sp, letterSpacing = 0.6.sp)
-        }
+        Text("取消", fontFamily = SignalKit.sans, fontSize = 12.sp, letterSpacing = 0.6.sp)
       }
     },
   )

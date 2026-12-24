@@ -4,7 +4,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import pw.barateza.hatch.model.TunnelConfig
 import pw.barateza.hatch.model.TunnelState
-import pw.barateza.hatch.runtime.tailscale.TailscaleCheck
 
 /** The three radically different prototype directions. */
 enum class Variant(val label: String, val tagline: String) {
@@ -31,8 +30,6 @@ data class HatchUiState(
   val isDemo: Boolean = false,
   /** Wall clock, ticked once a second by the controller. */
   val nowMillis: Long = System.currentTimeMillis(),
-  /** Present when a Tailscale-only host is unreachable and the user must be warned. */
-  val tailscalePrompt: TailscaleCheck? = null,
 )
 
 /** The single set of user intents a variant can raise. */
@@ -45,16 +42,6 @@ interface TunnelActions {
   fun openLocalUrl()
 
   fun openSettings()
-
-  /** Re-run the Cloudflare Access sign-in flow. */
-  fun reauthenticate()
-
-  /** The user saw the Tailscale warning and chose to try the tunnel anyway. */
-  fun connectAnyway()
-
-  fun dismissTailscalePrompt()
-
-  fun openTailscale()
 
   /** Approve the current first-use SSH host key and retry. */
   fun trustHostKey()

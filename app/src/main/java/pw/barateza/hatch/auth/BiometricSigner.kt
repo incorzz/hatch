@@ -36,15 +36,15 @@ object BiometricSigner {
     return when (manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)) {
       BiometricManager.BIOMETRIC_SUCCESS -> BiometricAvailability.Available
       BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED ->
-        BiometricAvailability.Unavailable("No strong biometric is enrolled in Android Settings.")
+        BiometricAvailability.Unavailable("请先在 Android 系统设置中录入符合强生物识别要求的指纹或人脸。")
       BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE ->
-        BiometricAvailability.Unavailable("This device has no strong biometric hardware.")
+        BiometricAvailability.Unavailable("此设备没有支持强生物识别的硬件。")
       BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE ->
-        BiometricAvailability.Unavailable("Biometric hardware is temporarily unavailable.")
+        BiometricAvailability.Unavailable("生物识别硬件暂时不可用。")
       BiometricManager.BIOMETRIC_ERROR_SECURITY_UPDATE_REQUIRED ->
-        BiometricAvailability.Unavailable("A system security update is required for biometrics.")
+        BiometricAvailability.Unavailable("请先安装系统安全更新，再使用生物识别。")
       else ->
-        BiometricAvailability.Unavailable("Strong biometric authentication is not available on this device.")
+        BiometricAvailability.Unavailable("此设备无法使用强生物识别。")
     }
   }
 
@@ -68,7 +68,7 @@ object BiometricSigner {
               if (!cont.isActive) return
               val authorized = result.cryptoObject?.signature
               if (authorized == null) {
-                cont.resume(BiometricSignResult.Error("Biometric prompt returned no authorized signature"))
+                cont.resume(BiometricSignResult.Error("生物识别验证未返回已授权的签名对象"))
                 return
               }
               val outcome =
@@ -78,7 +78,7 @@ object BiometricSigner {
                 } catch (_: KeyPermanentlyInvalidatedException) {
                   BiometricSignResult.KeyInvalidated
                 } catch (t: Throwable) {
-                  BiometricSignResult.Error(t.message ?: "Signing failed")
+                  BiometricSignResult.Error(t.message ?: "签名失败")
                 }
               cont.resume(outcome)
             }
@@ -106,7 +106,7 @@ object BiometricSigner {
           BiometricPrompt.PromptInfo.Builder()
             .setTitle(title)
             .setSubtitle(subtitle)
-            .setNegativeButtonText("Cancel")
+            .setNegativeButtonText("取消")
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
 
@@ -120,7 +120,7 @@ object BiometricSigner {
           if (cont.isActive) cont.resume(BiometricSignResult.KeyInvalidated)
         } catch (t: Throwable) {
           if (cont.isActive) {
-            cont.resume(BiometricSignResult.Error(t.message ?: "Unable to launch biometric prompt"))
+            cont.resume(BiometricSignResult.Error(t.message ?: "无法打开生物识别验证窗口"))
           }
         }
       }

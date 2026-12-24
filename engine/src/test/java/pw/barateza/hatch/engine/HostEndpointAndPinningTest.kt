@@ -38,27 +38,22 @@ class HostEndpointAndPinningTest {
   @Test
   fun defaultConfigUsesDirectSshPort22() {
     val cfg = TunnelConfig()
-    assertFalse(cfg.useCloudflareAccess)
     assertEquals(22, cfg.sshPort)
-    assertEquals("no endpoint", cfg.endpointLabel)
+    assertEquals("尚未设置 SSH 主机", cfg.endpointLabel)
   }
 
   @Test
-  fun sameHostDifferentPortsAndCloudflareHaveDistinctKeys() {
+  fun sameHostDifferentPortsHaveDistinctKeys() {
     val port22 = HostEndpoint.direct("SSH.Example.COM ", 22)
     val port2222 = HostEndpoint.direct("ssh.example.com", 2222)
-    val cf = HostEndpoint.cloudflare("HTTPS://SSH.Example.COM/")
 
     assertEquals("ssh:ssh.example.com:22", port22.storageKey)
     assertEquals("ssh:ssh.example.com:2222", port2222.storageKey)
-    assertEquals("cf:ssh.example.com", cf.storageKey)
 
     assertNotEquals(port22.storageKey, port2222.storageKey)
-    assertNotEquals(port22.storageKey, cf.storageKey)
     assertEquals("ssh.example.com", port22.displayLabel)
     assertEquals("ssh.example.com:2222", port2222.displayLabel)
     assertEquals("ssh.example.com:22", port22.securityLabel)
-    assertEquals("ssh.example.com (Cloudflare Access)", cf.securityLabel)
   }
 
   @Test
@@ -120,7 +115,6 @@ class HostEndpointAndPinningTest {
         host = "2001:db8::1",
         sshPort = 2222,
         sshUser = "alice",
-        useCloudflareAccess = false,
         localPort = 3080,
         remoteHost = "127.0.0.1",
         remotePort = 3080,
@@ -129,6 +123,10 @@ class HostEndpointAndPinningTest {
       )
     assertNull(TunnelConfigValidator.validate(validBase))
     assertNull(TunnelConfigValidator.validate(validBase.copy(host = "[2001:db8::1]", sshPort = 1, localPort = 65535, remotePort = 1)))
+
+    for (url in listOf("https://ssh.example.com", "ssh.example.com/path", "ssh://[2001:db8::1]")) {
+      assertEquals(ErrorKind.CONFIG, TunnelConfigValidator.validate(validBase.copy(host = url))?.kind)
+    }
 
     for (badPort in listOf(0, -1, 65536)) {
       assertEquals(ErrorKind.CONFIG, TunnelConfigValidator.validate(validBase.copy(sshPort = badPort))?.kind)

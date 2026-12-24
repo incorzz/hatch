@@ -17,8 +17,6 @@ import pw.barateza.hatch.model.ErrorKind
 enum class FailureAction {
   /** Wait out the backoff and connect again. */
   RETRY,
-  /** Cloudflare Access rejected the token: go back to NEEDS_AUTH (never consumes an attempt). */
-  NEEDS_AUTH,
   /** Stop retrying and surface an ERROR. */
   FATAL,
 }
@@ -38,28 +36,18 @@ data class FailureClassification(
   companion object {
     fun titleFor(kind: ErrorKind): String =
       when (kind) {
-        ErrorKind.ACCESS_AUTH -> "Cloudflare Access login required"
-        ErrorKind.HOST_KEY -> "SSH host key changed"
-        ErrorKind.SSH_AUTH -> "SSH authentication failed"
-        ErrorKind.NETWORK -> "Network error"
-        ErrorKind.DNS -> "Cannot reach the SSH host"
-        ErrorKind.TIMEOUT -> "Connection timed out"
-        ErrorKind.PORT_IN_USE -> "Local port already in use"
-        ErrorKind.PROTOCOL -> "Tunnel protocol error"
-        ErrorKind.CONFIG -> "Invalid configuration"
-        ErrorKind.UNKNOWN -> "Tunnel error"
+        ErrorKind.HOST_KEY -> "SSH 主机密钥已变更"
+        ErrorKind.SSH_AUTH -> "SSH 认证失败"
+        ErrorKind.NETWORK -> "网络异常"
+        ErrorKind.DNS -> "无法解析 SSH 主机名"
+        ErrorKind.TIMEOUT -> "连接超时"
+        ErrorKind.PORT_IN_USE -> "本地端口已被占用"
+        ErrorKind.PROTOCOL -> "隧道协议错误"
+        ErrorKind.CONFIG -> "配置无效"
+        ErrorKind.UNKNOWN -> "隧道异常"
       }
   }
 }
-
-/** Carries the HTTP status of a failed WebSocket upgrade (OkHttp gives it to `onFailure`). */
-class WebSocketUpgradeException(
-  val httpStatus: Int?,
-  cause: Throwable? = null,
-) : IOException(
-  if (httpStatus != null) "WebSocket upgrade failed with HTTP $httpStatus" else "WebSocket upgrade failed",
-  cause,
-)
 
 /** Invalid local configuration (bad host, missing key, fixed port is zero, ...). */
 class ConfigException(message: String) : IOException(message)
@@ -73,11 +61,6 @@ object ErrorClassifier {
   fun classify(throwable: Throwable): FailureClassification {
     val chain = throwable.causeChain()
 
-    chain.firstInstance<WebSocketUpgradeException>()?.let { upgrade ->
-      // A status means Cloudflare answered the upgrade itself; without one the cause chain
-      // (DNS, timeout, TLS, ...) carries the useful information.
-      if (upgrade.httpStatus != null) return fromHttpStatus(upgrade.httpStatus)
-    }
     if (chain.any { it is ConfigException }) {
       return FailureClassification(ErrorKind.CONFIG, retryable = false, action = FailureAction.FATAL)
     }
@@ -183,12 +166,10 @@ object ErrorClassifier {
           "unexpected end of stream",
           "stream was reset",
           "connection closed",
-          "websocket transport",
           "socket closed",
           "network is unreachable",
           "connection abort",
           "network error",
-          "websocket upgrade failed",
           "eof",
         ).any(combined::contains)
     if (looksLikeNetwork) {
@@ -204,23 +185,6 @@ object ErrorClassifier {
     }
     return FailureClassification(ErrorKind.UNKNOWN, retryable = true, action = FailureAction.RETRY)
   }
-
-  /** Classification of a failed WebSocket upgrade given the HTTP status (if any). */
-  fun fromHttpStatus(httpStatus: Int?): FailureClassification =
-    when {
-      httpStatus == null -> FailureClassification(ErrorKind.NETWORK, retryable = true, action = FailureAction.RETRY)
-      httpStatus == 302 || httpStatus == 303 || httpStatus == 307 || httpStatus == 308 ||
-        httpStatus == 401 || httpStatus == 403 ->
-        FailureClassification(ErrorKind.ACCESS_AUTH, retryable = true, action = FailureAction.NEEDS_AUTH)
-      httpStatus == 408 || httpStatus == 425 || httpStatus == 429 || httpStatus in 500..599 ->
-        FailureClassification(ErrorKind.NETWORK, retryable = true, action = FailureAction.RETRY)
-      httpStatus in 400..499 ->
-        FailureClassification(ErrorKind.PROTOCOL, retryable = true, action = FailureAction.RETRY)
-      else -> FailureClassification(ErrorKind.PROTOCOL, retryable = true, action = FailureAction.RETRY)
-    }
-
-  private inline fun <reified T : Throwable> List<Throwable>.firstInstance(): T? =
-    firstOrNull { it is T } as? T
 
   private fun Throwable.causeChain(): List<Throwable> {
     val result = mutableListOf<Throwable>()

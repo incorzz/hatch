@@ -17,10 +17,8 @@ interface HostKeyPinStore {
 /**
  * Trust-on-first-use pinning for SSH host keys.
  *
- * Pins are keyed by canonical [HostEndpoint] (`ssh:<host>:<port>` or `cf:<host>`), so different
- * ports, IPv6 forms, and Cloudflare Access entries are tracked independently. A changed pin is
- * never overwritten automatically: the engine fails closed until the user explicitly forgets it
- * and accepts the new key.
+ * Pins are keyed by SSH host and port. A changed pin is never overwritten automatically.
+ * The engine refuses to connect until the user forgets the old pin and accepts the new key.
  */
 class HostKeyStore(context: Context) : HostKeyPinStore {
   private val preferences =

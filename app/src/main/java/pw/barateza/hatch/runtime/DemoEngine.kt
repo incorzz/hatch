@@ -67,14 +67,6 @@ class DemoTunnelEngine(
     }
   }
 
-  override fun submitAccessToken(jwt: String) {
-    if (_state.value.phase == Phase.NEEDS_AUTH) {
-      _state.update { it.copy(phase = Phase.AUTHENTICATING, authUrl = null) }
-      job?.cancel()
-      job = scope.launch { simulate(config) }
-    }
-  }
-
   private suspend fun simulate(config: TunnelConfig) {
     logTick = 0
     _state.value =
@@ -83,13 +75,13 @@ class DemoTunnelEngine(
         maxAttempts = config.maxRetries,
         localUrl = config.localUrl,
         networkType = "Wi-Fi",
-        logs = listOf(log(LogLevel.INFO, "Resolving ${config.host} · Cloudflare edge")),
+        logs = listOf(log(LogLevel.INFO, "Resolving ${config.host}")),
       )
     delay(700)
     _state.update {
       it.copy(
         phase = Phase.CONNECTING,
-        logs = it.logs + log(LogLevel.INFO, "Access session reused · expires in 23h") + log(LogLevel.INFO, "Opening wss://${config.host}"),
+        logs = it.logs + log(LogLevel.INFO, "Direct TCP connection to ${config.endpointLabel}"),
       )
     }
     delay(1_350)
@@ -100,7 +92,6 @@ class DemoTunnelEngine(
         quality = Quality.GOOD,
         logs =
           it.logs +
-            log(LogLevel.INFO, "WebSocket upgraded · 101") +
             log(LogLevel.INFO, "SSH handshake · curve25519-sha256") +
             log(LogLevel.INFO, "Forwarding 127.0.0.1:${config.localPort} → ${config.remoteHost}:${config.remotePort}"),
       )

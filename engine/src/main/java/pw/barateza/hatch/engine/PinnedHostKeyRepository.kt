@@ -14,29 +14,27 @@ internal object TunnelConfigValidator {
     val endpoint = cfg.hostEndpoint
     val detail =
       when {
-        cfg.host.isBlank() -> "The SSH host is empty."
-        endpoint.connectHost.isBlank() || endpoint.connectHost.any(Char::isWhitespace) ->
-          "The SSH host is invalid."
+        cfg.host.isBlank() -> "请填写 SSH 主机。"
+        endpoint.connectHost.isBlank() || endpoint.connectHost.any(Char::isWhitespace) || '/' in endpoint.connectHost ->
+          "SSH 主机地址无效。"
         endpoint.connectHost.contains('[') || endpoint.connectHost.contains(']') ->
-          "Enter only the host or IPv6 address (put the port in SSH port)."
-        !cfg.useCloudflareAccess && HostEndpoint.hasUnexpectedPortSuffix(endpoint.connectHost) ->
-          "Put the port in the SSH port field instead of the host field."
-        cfg.useCloudflareAccess && CloudflareAccess.tunnelUrl(cfg.host) == null ->
-          "The Cloudflare Access host is invalid."
-        cfg.sshPort !in 1..65535 -> "The SSH port must be in 1..65535."
-        cfg.sshUser.isBlank() -> "The SSH user is empty."
+          "请只填写主机名或 IPv6 地址，端口号填在“SSH 端口”中。"
+        HostEndpoint.hasUnexpectedPortSuffix(endpoint.connectHost) ->
+          "请将端口号从主机地址移到“SSH 端口”中。"
+        cfg.sshPort !in 1..65535 -> "SSH 端口必须在 1 到 65535 之间。"
+        cfg.sshUser.isBlank() -> "请填写 SSH 用户名。"
         cfg.localPort !in 1..65535 ->
-          "The local port must be a fixed port in 1..65535 (0 would ask the OS for a random port)."
-        cfg.remoteHost.isBlank() -> "The remote host is empty."
-        cfg.remotePort !in 1..65535 -> "The remote port must be in 1..65535."
+          "请指定 1 到 65535 之间的固定本地端口。设为 0 会让系统随机分配端口。"
+        cfg.remoteHost.isBlank() -> "请填写远程主机。"
+        cfg.remotePort !in 1..65535 -> "远程端口必须在 1 到 65535 之间。"
         cfg.authMode == SshAuthMode.KEY && cfg.privateKey.isBlank() ->
-          "SSH key authentication needs a private key."
+          "使用 SSH 密钥认证时，请填写私钥。"
         cfg.authMode == SshAuthMode.PASSWORD && cfg.password.isEmpty() ->
-          "SSH password authentication needs a password."
-        cfg.baseDelayMs < 0L || cfg.maxDelayMs < 0L -> "Retry delays must not be negative."
+          "使用 SSH 密码认证时，请填写密码。"
+        cfg.baseDelayMs < 0L || cfg.maxDelayMs < 0L -> "重试延迟不能为负数。"
         else -> null
       } ?: return null
-    return TunnelError(ErrorKind.CONFIG, "Invalid configuration", detail, retryable = false)
+    return TunnelError(ErrorKind.CONFIG, FailureClassification.titleFor(ErrorKind.CONFIG), detail, retryable = false)
   }
 }
 

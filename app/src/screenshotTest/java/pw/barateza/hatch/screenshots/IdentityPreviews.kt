@@ -14,11 +14,8 @@ import pw.barateza.hatch.ui.TunnelActions
 import pw.barateza.hatch.ui.Variant
 import pw.barateza.hatch.ui.identity.BalanceIdentity
 import pw.barateza.hatch.ui.identity.PlateIdentity
-import pw.barateza.hatch.runtime.tailscale.TailscaleCheck
-import pw.barateza.hatch.runtime.tailscale.TailscaleState
 import pw.barateza.hatch.ui.identity.SignalIdentity
 import pw.barateza.hatch.ui.security.HostKeyDialog
-import pw.barateza.hatch.ui.security.TailscaleDialog
 import pw.barateza.hatch.ui.settings.SettingsScreen
 
 /**
@@ -37,10 +34,6 @@ private object NoopIdentityActions : TunnelActions {
   override fun retryNow() = Unit
   override fun openLocalUrl() = Unit
   override fun openSettings() = Unit
-  override fun reauthenticate() = Unit
-  override fun connectAnyway() = Unit
-  override fun dismissTailscalePrompt() = Unit
-  override fun openTailscale() = Unit
   override fun trustHostKey() = Unit
   override fun cancelHostKey() = Unit
   override fun copyDiagnostics() = Unit
@@ -83,12 +76,6 @@ fun BalanceRetryingPreview() =
   Frame({ BalanceIdentity(it, NoopIdentityActions, Modifier) }, Phase.RETRYING, Quality.POOR)
 
 @PreviewTest
-@Preview(name = "balance-auth", device = PHONE, showBackground = true)
-@Composable
-fun BalanceAuthPreview() =
-  Frame({ BalanceIdentity(it, NoopIdentityActions, Modifier) }, Phase.NEEDS_AUTH)
-
-@PreviewTest
 @Preview(name = "balance-error", device = PHONE, showBackground = true)
 @Composable
 fun BalanceErrorPreview() =
@@ -129,11 +116,6 @@ fun SIGNALConnectedShortPreview() =
 @Composable
 fun SIGNALRetryingPreview() =
   Frame({ SignalIdentity(it, NoopIdentityActions, Modifier) }, Phase.RETRYING, Quality.POOR)
-
-@PreviewTest
-@Preview(name = "signal-auth", device = PHONE, showBackground = true)
-@Composable
-fun SIGNALAuthPreview() = Frame({ SignalIdentity(it, NoopIdentityActions, Modifier) }, Phase.NEEDS_AUTH)
 
 @PreviewTest
 @Preview(name = "signal-error", device = PHONE, showBackground = true)
@@ -196,11 +178,6 @@ fun PLATERetryingPreview() =
   Frame({ PlateIdentity(it, NoopIdentityActions, Modifier) }, Phase.RETRYING, Quality.POOR)
 
 @PreviewTest
-@Preview(name = "plate-auth", device = PHONE, showBackground = true)
-@Composable
-fun PLATEAuthPreview() = Frame({ PlateIdentity(it, NoopIdentityActions, Modifier) }, Phase.NEEDS_AUTH)
-
-@PreviewTest
 @Preview(name = "plate-error", device = PHONE, showBackground = true)
 @Composable
 fun PLATEErrorPreview() = Frame({ PlateIdentity(it, NoopIdentityActions, Modifier) }, Phase.ERROR)
@@ -247,25 +224,6 @@ fun SignalHostKeyPreview() {
         ),
       onTrust = {},
       onCancel = {},
-    )
-  }
-}
-
-@PreviewTest
-@Preview(name = "signal-tailscale", device = PHONE, showBackground = true)
-@Composable
-fun SignalTailscalePreview() {
-  HatchTheme(darkTheme = true) {
-    TailscaleDialog(
-      check =
-        TailscaleCheck(
-          state = TailscaleState.VPN_OFF,
-          host = "harness.tailnet-1a2b.ts.net",
-          message = "This host looks like it is only reachable on your tailnet, and Tailscale is off.",
-        ),
-      onOpenTailscale = {},
-      onConnectAnyway = {},
-      onDismiss = {},
     )
   }
 }

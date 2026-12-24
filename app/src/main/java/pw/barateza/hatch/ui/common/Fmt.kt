@@ -1,6 +1,7 @@
 package pw.barateza.hatch.ui.common
 
 import java.util.Locale
+import pw.barateza.hatch.model.ErrorKind
 import pw.barateza.hatch.model.Quality
 
 /** Small formatting helpers shared by every variant. */
@@ -56,14 +57,40 @@ object Fmt {
     return if (seconds >= 60) "${seconds / 60}m ${seconds % 60}s" else "${seconds}s"
   }
 
+  fun networkLabel(type: String): String =
+    when (type) {
+      "Offline" -> "离线"
+      "Online" -> "在线"
+      "unknown" -> "网络未知"
+      "Ethernet" -> "以太网"
+      "Mobile" -> "移动网络"
+      "Bluetooth" -> "蓝牙"
+      "Low-power" -> "低功耗网络"
+      "Other" -> "其他网络"
+      else -> type
+    }
+
+  fun errorLabel(kind: ErrorKind?): String =
+    when (kind) {
+      ErrorKind.HOST_KEY -> "SSH 主机密钥"
+      ErrorKind.SSH_AUTH -> "SSH 认证"
+      ErrorKind.NETWORK -> "网络"
+      ErrorKind.DNS -> "DNS 解析"
+      ErrorKind.TIMEOUT -> "超时"
+      ErrorKind.PORT_IN_USE -> "端口占用"
+      ErrorKind.PROTOCOL -> "隧道协议"
+      ErrorKind.CONFIG -> "配置"
+      ErrorKind.UNKNOWN, null -> "未知"
+    }
+
   fun qualityLabel(quality: Quality): String =
     when (quality) {
-      Quality.EXCELLENT -> "Excellent"
-      Quality.GOOD -> "Good"
-      Quality.FAIR -> "Fair"
-      Quality.POOR -> "Poor"
-      Quality.OFFLINE -> "Offline"
-      Quality.UNKNOWN -> "Measuring"
+      Quality.EXCELLENT -> "极佳"
+      Quality.GOOD -> "良好"
+      Quality.FAIR -> "一般"
+      Quality.POOR -> "较差"
+      Quality.OFFLINE -> "离线"
+      Quality.UNKNOWN -> "测量中"
     }
 
   fun qualityBars(quality: Quality): Int =

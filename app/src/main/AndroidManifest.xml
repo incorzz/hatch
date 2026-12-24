@@ -12,11 +12,6 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
-    <!-- Android 11+ package visibility: the Tailscale preflight checks this package by name. -->
-    <queries>
-        <package android:name="com.tailscale.ipn" />
-    </queries>
-
     <application
         android:name=".HatchApplication"
         android:allowBackup="false"
@@ -41,10 +36,11 @@
         </activity>
 
         <activity
-            android:name=".ui.auth.AuthActivity"
-            android:exported="false"
-            android:theme="@style/Theme.Hatch.Auth"
-            android:windowSoftInputMode="adjustResize" />
+            android:name=".ShortcutWorkspaceActivity"
+            android:exported="true"
+            android:documentLaunchMode="intoExisting"
+            android:taskAffinity=""
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|fontScale" />
 
         <service
             android:name=".service.TunnelService"

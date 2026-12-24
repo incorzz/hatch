@@ -17,7 +17,6 @@ internal object GridColors {
   val ink: Color = HatchPalette.GridInk
   val rule: Color = HatchPalette.GridRule
   val lime: Color = HatchPalette.GridLime
-  val violet: Color = HatchPalette.Violet
   val amber: Color = HatchPalette.Amber
   val coral: Color = HatchPalette.Coral
 }
@@ -32,7 +31,7 @@ internal val GridMicroLabel =
     letterSpacing = 1.2.sp,
   )
 
-/** Prose inside the auth / fault panels. */
+/** Prose inside the fault panel. */
 internal val GridProse =
   TextStyle(
     fontFamily = Inter,
@@ -58,9 +57,7 @@ internal fun gridSkin(tunnel: TunnelState): GridSkin =
   when (tunnel.phase) {
     Phase.IDLE -> GridSkin("STANDBY", "ENGAGE", "TAP TO CONNECT", GridColors.ink, 0f, false)
     Phase.CHECKING -> GridSkin("CHECKING", "SCAN", "RESOLVING ENDPOINT", GridColors.ink, 0.18f, true)
-    Phase.NEEDS_AUTH -> GridSkin("SIGN-IN", "SIGN IN", "EMAIL OTP REQUIRED", GridColors.violet, 0.32f, false)
     Phase.NEEDS_HOST_KEY -> GridSkin("VERIFY", "VERIFY", "NEW HOST KEY", GridColors.amber, 0.5f, false)
-    Phase.AUTHENTICATING -> GridSkin("VERIFYING", "VERIFY", "VALIDATING TOKEN", GridColors.violet, 0.48f, true)
     Phase.CONNECTING -> GridSkin("LINKING", "LINKING", "SSH HANDSHAKE", GridColors.ink, 0.66f, true)
     Phase.CONNECTED -> GridSkin("LIVE", "LIVE", "TAP TO DISCONNECT", GridColors.lime, 1f, true)
     Phase.DEGRADED -> GridSkin("DEGRADED", "DEGRADED", "TAP TO DISCONNECT", GridColors.amber, 0.84f, true)

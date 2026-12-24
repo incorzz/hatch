@@ -16,7 +16,7 @@ Use GitHub's private vulnerability reporting on this repository
 - reproduction steps or a proof of concept,
 - any suggested fix.
 
-Do not include real SSH keys, Access JWTs, hostnames, or personal data. If a secret may have been
+Do not include real SSH keys, session cookies, hostnames, or personal data. If a secret may have been
 exposed, rotate it first; a report is not a substitute for rotation.
 
 This is a small project maintained on a best-effort basis. You will get an acknowledgement when
@@ -24,10 +24,10 @@ the report is seen, and credit in the fix notes if you want it.
 
 ## Scope
 
-In scope: the Android app, the `:engine` transport, credential storage, host-key pinning, the auth
+In scope: the Android app, the `:engine` transport, credential storage, host-key pinning, the business
 WebView, and the foreground service.
 
-Out of scope: the security of your own SSH server, Cloudflare Access policy, Tailscale tailnet, or
+Out of scope: the security of your own SSH server or
 the service you forward; and attacks that require a rooted device or an unlocked, compromised
 phone.
 

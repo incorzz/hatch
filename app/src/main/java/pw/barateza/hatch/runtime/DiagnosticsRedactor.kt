@@ -10,10 +10,10 @@ object DiagnosticsRedactor {
   private val privateKeyBlock =
     Regex("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
   private val tokenQuery =
-    Regex("(?i)([?&](?:token|cf_authorization|access_token|code|signature|challenge)=)[^&\\s]+")
+    Regex("(?i)([?&](?:token|access_token|code|signature|challenge)=)[^&\\s]+")
   private val setCookieHeader = Regex("(?im)^(set-cookie\\s*:\\s*).+$")
   private val cookiePair =
-    Regex("(?i)((?:CF_Authorization|hatch_session|hatch_debug_session|session_id|session|sid)=)[^;\\s]+")
+    Regex("(?i)((?:hatch_session|hatch_debug_session|session_id|session|sid)=)[^;\\s]+")
   private val jsonSecret =
     Regex("(?i)(\"(?:signature|challenge|password|passphrase|token|access_token|cookie)\"\\s*:\\s*\")[^\"]+(\")")
   private val assignment =

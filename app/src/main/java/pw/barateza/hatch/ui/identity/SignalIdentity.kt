@@ -20,10 +20,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -33,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
@@ -46,6 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.pow
+import pw.barateza.hatch.model.ErrorKind
 import pw.barateza.hatch.model.Phase
 import pw.barateza.hatch.model.Quality
 import pw.barateza.hatch.model.SshAuthMode
@@ -60,7 +67,7 @@ import pw.barateza.hatch.ui.common.rememberReduceMotion
 // SIGNAL — a carrier board.
 //
 // Matte black field. One paper-white conductor line across the face; the
-// integrity of that line is the state of the tunnel. Condensed capitals name
+// integrity of that line is the state of the tunnel. A short label names
 // the state, one sentence says what it means, a mono readout carries the
 // measurements, and the control is the board's one switch. No ornament: every
 // mark is either the signal or an annotation of it.
@@ -74,6 +81,10 @@ fun SignalIdentity(
   state: HatchUiState,
   actions: TunnelActions,
   modifier: Modifier = Modifier,
+  profileLabel: String? = null,
+  activeCount: Int = 0,
+  hasProfiles: Boolean = true,
+  onOpenSwitcher: (() -> Unit)? = null,
 ) {
   BoxWithConstraints(modifier.fillMaxSize().background(SignalKit.field)) {
     val compact = maxHeight < 900.dp
@@ -81,9 +92,12 @@ fun SignalIdentity(
     // Landscape and very wide windows take the stacked, scrollable board: the portrait frame
     // assumes a phone held upright and must never clip in a 411 dp-high viewport.
     when {
-      fontScale > 1.4f -> SignalFlow(state, actions, compact, fontScale)
-      maxWidth > maxHeight -> SignalWide(state, actions, compact, fontScale)
-      else -> SignalFrame(state, actions, compact, fontScale)
+      fontScale > 1.4f || state.tunnel.error?.kind == ErrorKind.HOST_KEY ->
+        SignalFlow(state, actions, compact, fontScale, profileLabel, activeCount, hasProfiles, onOpenSwitcher)
+      maxWidth > maxHeight ->
+        SignalWide(state, actions, compact, fontScale, profileLabel, activeCount, hasProfiles, onOpenSwitcher)
+      else ->
+        SignalFrame(state, actions, compact, fontScale, profileLabel, activeCount, hasProfiles, onOpenSwitcher)
     }
   }
 }
@@ -95,6 +109,10 @@ private fun SignalFrame(
   actions: TunnelActions,
   compact: Boolean,
   fontScale: Float,
+  profileLabel: String?,
+  activeCount: Int,
+  hasProfiles: Boolean,
+  onOpenSwitcher: (() -> Unit)?,
 ) {
   val phase = state.tunnel.phase
   Column(
@@ -106,7 +124,13 @@ private fun SignalFrame(
         .padding(horizontal = 24.dp)
         .padding(top = 14.dp, bottom = 14.dp),
   ) {
-    SignalTopBar(onSettings = actions::openSettings)
+    SignalTopBar(
+      profileLabel = profileLabel,
+      activeCount = activeCount,
+      hasProfiles = hasProfiles,
+      onOpenSwitcher = onOpenSwitcher,
+      onSettings = actions::openSettings,
+    )
     Spacer(Modifier.height(18.dp))
     SignalDestination(state, compact)
     // The readout cluster is centred in the board: the two margins are equal and
@@ -120,7 +144,7 @@ private fun SignalFrame(
     Spacer(Modifier.height(18.dp))
     SignalMiddle(state, actions, compact)
     Spacer(Modifier.weight(1f))
-    SignalControlBand(state, actions, compact)
+    SignalControlBand(state, actions, compact, hasProfiles)
     Spacer(Modifier.height(14.dp))
     SignalFooter(onCopyNotes = actions::copyDiagnostics)
   }
@@ -133,6 +157,10 @@ private fun SignalFlow(
   actions: TunnelActions,
   compact: Boolean,
   fontScale: Float,
+  profileLabel: String?,
+  activeCount: Int,
+  hasProfiles: Boolean,
+  onOpenSwitcher: (() -> Unit)?,
 ) {
   val phase = state.tunnel.phase
   Column(
@@ -145,7 +173,13 @@ private fun SignalFlow(
         .padding(horizontal = 24.dp)
         .padding(top = 16.dp, bottom = 20.dp),
   ) {
-    SignalTopBar(onSettings = actions::openSettings)
+    SignalTopBar(
+      profileLabel = profileLabel,
+      activeCount = activeCount,
+      hasProfiles = hasProfiles,
+      onOpenSwitcher = onOpenSwitcher,
+      onSettings = actions::openSettings,
+    )
     Spacer(Modifier.height(20.dp))
     SignalDestination(state, compact)
     Spacer(Modifier.height(40.dp))
@@ -157,7 +191,7 @@ private fun SignalFlow(
     Spacer(Modifier.height(18.dp))
     SignalMiddle(state, actions, compact)
     Spacer(Modifier.height(40.dp))
-    SignalControlBand(state, actions, compact)
+    SignalControlBand(state, actions, compact, hasProfiles)
     Spacer(Modifier.height(20.dp))
     SignalFooter(onCopyNotes = actions::copyDiagnostics)
   }
@@ -174,6 +208,10 @@ private fun SignalWide(
   actions: TunnelActions,
   compact: Boolean,
   fontScale: Float,
+  profileLabel: String?,
+  activeCount: Int,
+  hasProfiles: Boolean,
+  onOpenSwitcher: (() -> Unit)?,
 ) {
   val phase = state.tunnel.phase
   Column(
@@ -184,13 +222,18 @@ private fun SignalWide(
         .padding(horizontal = 32.dp)
         .padding(top = 20.dp, bottom = 20.dp),
   ) {
-    SignalTopBar(onSettings = actions::openSettings)
+    SignalTopBar(
+      profileLabel = profileLabel,
+      activeCount = activeCount,
+      hasProfiles = hasProfiles,
+      onOpenSwitcher = onOpenSwitcher,
+      onSettings = actions::openSettings,
+    )
     Spacer(Modifier.height(18.dp))
     Row(Modifier.fillMaxSize()) {
       Column(Modifier.weight(1f)) {
         SignalDestination(state, compact)
         Spacer(Modifier.height(26.dp))
-        val cap = if (fontScale > 1.05f) 1.05f / fontScale else 1f
         SignalStatus(phase, compact, fontScale, maxLines = 2)
         Spacer(Modifier.height(12.dp))
         SignalSentence(phase, compact)
@@ -201,7 +244,7 @@ private fun SignalWide(
         Spacer(Modifier.height(16.dp))
         SignalMiddle(state, actions, compact)
         Spacer(Modifier.weight(1f))
-        SignalControlBand(state, actions, compact)
+        SignalControlBand(state, actions, compact, hasProfiles)
         Spacer(Modifier.height(14.dp))
         SignalFooter(onCopyNotes = actions::copyDiagnostics)
       }
@@ -214,31 +257,85 @@ private fun SignalWide(
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun SignalTopBar(onSettings: () -> Unit) {
+private fun SignalTopBar(
+  profileLabel: String?,
+  activeCount: Int,
+  hasProfiles: Boolean,
+  onOpenSwitcher: (() -> Unit)?,
+  onSettings: () -> Unit,
+) {
   Row(
     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
     horizontalArrangement = Arrangement.SpaceBetween,
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    Text(
-      text = "HATCH",
-      color = SignalKit.paper,
-      fontFamily = SignalKit.sans,
-      fontWeight = FontWeight.SemiBold,
-      fontSize = 16.sp,
-      lineHeight = 19.sp,
-      letterSpacing = 1.2.sp,
-    )
+    if (onOpenSwitcher != null) {
+      Row(
+        modifier =
+          Modifier
+            .weight(1f, fill = false)
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button, onClickLabel = "切换工作区", onClick = onOpenSwitcher)
+            .padding(end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = profileLabel?.takeIf { it.isNotBlank() } ?: "HATCH",
+          color = SignalKit.paper,
+          fontFamily = SignalKit.sans,
+          fontWeight = FontWeight.SemiBold,
+          fontSize = 16.sp,
+          lineHeight = 19.sp,
+          letterSpacing = 0.8.sp,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f, fill = false),
+        )
+        Spacer(Modifier.width(4.dp))
+        Icon(
+          Icons.Rounded.KeyboardArrowDown,
+          contentDescription = null,
+          tint = SignalKit.muted,
+          modifier = Modifier.size(18.dp),
+        )
+        if (activeCount > 0) {
+          Spacer(Modifier.width(6.dp))
+          Text(
+            text = "$activeCount 活跃",
+            style = SignalKit.figures,
+            color = SignalKit.accent,
+            fontSize = 11.sp,
+            maxLines = 1,
+          )
+        }
+      }
+    } else {
+      Text(
+        text = "HATCH",
+        color = SignalKit.paper,
+        fontFamily = SignalKit.sans,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 16.sp,
+        lineHeight = 19.sp,
+        letterSpacing = 1.2.sp,
+      )
+    }
+    Spacer(Modifier.width(12.dp))
     Row(
       modifier =
         Modifier
           .heightIn(min = 48.dp)
-          .clickable(role = Role.Button, onClickLabel = "Open settings", onClick = onSettings)
+          .clickable(
+            role = Role.Button,
+            onClickLabel = if (hasProfiles) "打开设置" else "新建配置",
+            onClick = onSettings,
+          )
           .padding(horizontal = 2.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Text(
-        text = "SETTINGS",
+        text = if (hasProfiles) "设置" else "新建",
         color = SignalKit.muted,
         fontFamily = SignalKit.sans,
         fontSize = 12.sp,
@@ -271,7 +368,7 @@ private fun SignalDestination(state: HatchUiState, compact: Boolean) {
     )
     Spacer(Modifier.width(16.dp))
     Text(
-      text = state.tunnel.networkType.uppercase(),
+      text = Fmt.networkLabel(state.tunnel.networkType),
       color = SignalKit.muted,
       fontFamily = SignalKit.sans,
       fontSize = 11.sp,
@@ -282,13 +379,13 @@ private fun SignalDestination(state: HatchUiState, compact: Boolean) {
   }
   Spacer(Modifier.height(5.dp))
   Text(
-    text = accessLine(config.useCloudflareAccess, config.authMode),
+    text = accessLine(config.authMode),
     color = SignalKit.paper.copy(alpha = 0.7f),
     fontFamily = SignalKit.sans,
     fontSize = 15.sp,
     lineHeight = 19.sp,
     letterSpacing = 0.2.sp,
-    maxLines = 1,
+    maxLines = 2,
     overflow = TextOverflow.Ellipsis,
   )
   Spacer(Modifier.height(6.dp))
@@ -304,11 +401,10 @@ private fun SignalDestination(state: HatchUiState, compact: Boolean) {
   )
 }
 
-private fun accessLine(cloudflareAccess: Boolean, authMode: SshAuthMode): String =
+private fun accessLine(authMode: SshAuthMode): String =
   when {
-    cloudflareAccess -> "Cloudflare Access · email code"
-    authMode == SshAuthMode.PASSWORD -> "Direct SSH · password"
-    else -> "Direct SSH · key"
+    authMode == SshAuthMode.PASSWORD -> "SSH 直连 · 密码"
+    else -> "SSH 直连 · 私钥"
   }
 
 // ---------------------------------------------------------------------------
@@ -336,18 +432,16 @@ private fun SignalStatus(phase: Phase, compact: Boolean, fontScale: Float, maxLi
 
 private fun statusWord(phase: Phase): String =
   when (phase) {
-    Phase.IDLE -> "IDLE"
-    Phase.CHECKING -> "CHECK"
-    Phase.NEEDS_AUTH -> "AUTH"
-    Phase.NEEDS_HOST_KEY -> "HOLD"
-    Phase.AUTHENTICATING -> "VERIFY"
-    Phase.CONNECTING -> "LINK"
-    Phase.CONNECTED -> "LIVE"
-    Phase.DEGRADED -> "DEGRADED"
-    Phase.RETRYING -> "RETRY"
-    Phase.WAITING_FOR_NETWORK -> "OFFLINE"
-    Phase.STOPPING -> "CLOSING"
-    Phase.ERROR -> "ERROR"
+    Phase.IDLE -> "未连接"
+    Phase.CHECKING -> "检查中"
+    Phase.NEEDS_HOST_KEY -> "待确认"
+    Phase.CONNECTING -> "连接中"
+    Phase.CONNECTED -> "已连接"
+    Phase.DEGRADED -> "网络不佳"
+    Phase.RETRYING -> "重试中"
+    Phase.WAITING_FOR_NETWORK -> "已离线"
+    Phase.STOPPING -> "断开中"
+    Phase.ERROR -> "连接失败"
   }
 
 private fun statusColor(phase: Phase): Color =
@@ -374,18 +468,16 @@ private fun SignalSentence(phase: Phase, compact: Boolean) {
 
 private fun sentence(phase: Phase): String =
   when (phase) {
-    Phase.IDLE -> "The local forward is closed."
-    Phase.CHECKING -> "Checking the endpoint and the access token."
-    Phase.NEEDS_AUTH -> "The edge requires a browser sign-in."
-    Phase.NEEDS_HOST_KEY -> "Host key not verified."
-    Phase.AUTHENTICATING -> "Validating the sign-in with the edge."
-    Phase.CONNECTING -> "Bringing the carrier up."
-    Phase.CONNECTED -> "Carrier up. The local forward is open."
-    Phase.DEGRADED -> "Carrier degraded. The forward is still held."
-    Phase.RETRYING -> "The line dropped. Re-dialling."
-    Phase.WAITING_FOR_NETWORK -> "No network. Waiting for a link."
-    Phase.STOPPING -> "Releasing the local port."
-    Phase.ERROR -> "The carrier could not be established."
+    Phase.IDLE -> "本地端口转发已关闭。"
+    Phase.CHECKING -> "正在检查 SSH 主机和网络连接。"
+    Phase.NEEDS_HOST_KEY -> "请核对 SSH 主机密钥指纹。"
+    Phase.CONNECTING -> "正在建立 SSH 隧道。"
+    Phase.CONNECTED -> "SSH 隧道已建立，本地端口转发已开启。"
+    Phase.DEGRADED -> "连接质量下降，本地端口转发仍在运行。"
+    Phase.RETRYING -> "连接已中断，正在尝试重连。"
+    Phase.WAITING_FOR_NETWORK -> "网络不可用，正在等待网络恢复。"
+    Phase.STOPPING -> "正在释放本地端口。"
+    Phase.ERROR -> "无法建立 SSH 隧道。"
   }
 
 // ---------------------------------------------------------------------------
@@ -405,9 +497,7 @@ private fun carrierShape(phase: Phase): CarrierShape =
   when (phase) {
     Phase.IDLE -> CarrierShape.SHORT
     Phase.CHECKING -> CarrierShape.HALF
-    Phase.NEEDS_AUTH -> CarrierShape.SHORT
     Phase.NEEDS_HOST_KEY -> CarrierShape.SHORT
-    Phase.AUTHENTICATING -> CarrierShape.HALF
     Phase.CONNECTING -> CarrierShape.LONG
     Phase.CONNECTED -> CarrierShape.FULL
     Phase.DEGRADED -> CarrierShape.FULL
@@ -483,7 +573,6 @@ private fun carrierReach(phase: Phase): Float =
 private fun SignalMiddle(state: HatchUiState, actions: TunnelActions, compact: Boolean) {
   val tunnel = state.tunnel
   when (tunnel.phase) {
-    Phase.NEEDS_AUTH -> AuthNotice()
     Phase.ERROR -> ErrorNotice(state)
     Phase.RETRYING -> RetryNotice(tunnel)
     else -> {
@@ -521,7 +610,7 @@ private fun SignalReadout(tunnel: TunnelState, nowMillis: Long, compact: Boolean
 }
 
 private fun qualityValue(quality: Quality): String =
-  if (quality == Quality.UNKNOWN) "—" else Fmt.qualityLabel(quality).uppercase()
+  if (quality == Quality.UNKNOWN) "—" else Fmt.qualityLabel(quality)
 
 @Composable
 private fun ReadoutValue(text: String, modifier: Modifier = Modifier) {
@@ -563,7 +652,7 @@ private fun LocalAddressRow(tunnel: TunnelState, compact: Boolean, onOpen: () ->
         .heightIn(min = 48.dp)
         .clickable(
           role = Role.Button,
-          onClickLabel = "Open the local address in the browser",
+          onClickLabel = "在应用内打开本地地址",
           onClick = onOpen,
         )
         .padding(vertical = 12.dp),
@@ -582,7 +671,7 @@ private fun LocalAddressRow(tunnel: TunnelState, compact: Boolean, onOpen: () ->
     )
     Spacer(Modifier.width(12.dp))
     Text(
-      text = "OPEN IN BROWSER",
+      text = "打开网页",
       color = SignalKit.muted,
       fontFamily = SignalKit.sans,
       fontSize = 11.sp,
@@ -594,31 +683,15 @@ private fun LocalAddressRow(tunnel: TunnelState, compact: Boolean, onOpen: () ->
 }
 
 @Composable
-private fun AuthNotice() {
-  NoticeLabel("BROWSER SIGN-IN", SignalKit.muted)
-  Spacer(Modifier.height(8.dp))
-  Text(
-    text = "Continue to open the edge sign-in. The edge sends a one-time code by email.",
-    color = SignalKit.paper.copy(alpha = 0.82f),
-    fontFamily = SignalKit.sans,
-    fontSize = 15.sp,
-    lineHeight = 20.sp,
-    letterSpacing = 0.1.sp,
-    maxLines = 3,
-    overflow = TextOverflow.Ellipsis,
-  )
-}
-
-@Composable
 private fun ErrorNotice(state: HatchUiState) {
   val error = state.tunnel.error
   NoticeLabel(
-    text = "FAULT · " + (error?.kind?.name?.replace('_', ' ') ?: "UNKNOWN"),
+    text = "错误 · " + Fmt.errorLabel(error?.kind),
     color = SignalKit.fault,
   )
   Spacer(Modifier.height(8.dp))
   Text(
-    text = (error?.title ?: "Connection failed").uppercase(),
+    text = error?.title ?: "连接失败",
     color = SignalKit.paper,
     fontFamily = SignalKit.sans,
     fontWeight = FontWeight.SemiBold,
@@ -632,22 +705,23 @@ private fun ErrorNotice(state: HatchUiState) {
   Text(
     text =
       error?.detail
-        ?: "The tunnel stopped before the carrier came up. Try again, or check the endpoint in settings.",
+        ?: "隧道未能建立。请重试或在设置中检查连接目标。",
     color = SignalKit.paper.copy(alpha = 0.78f),
     fontFamily = SignalKit.sans,
     fontSize = 15.sp,
     lineHeight = 20.sp,
     letterSpacing = 0.1.sp,
-    maxLines = 3,
+    maxLines = if (error?.kind == ErrorKind.HOST_KEY) Int.MAX_VALUE else 3,
     overflow = TextOverflow.Ellipsis,
   )
 }
 
 @Composable
 private fun RetryNotice(tunnel: TunnelState) {
+  val attempts = if (tunnel.maxAttempts > 0) "${tunnel.attempt}/${tunnel.maxAttempts}" else "${tunnel.attempt}/∞"
   Text(
     text =
-      "Attempt ${tunnel.attempt} of ${tunnel.maxAttempts} · delay ${Fmt.countdown(tunnel.retryDelayMs)} · next ${Fmt.countdown(tunnel.retryRemainingMs)}",
+      "尝试 $attempts · 间隔 ${Fmt.countdown(tunnel.retryDelayMs)} · ${Fmt.countdown(tunnel.retryRemainingMs)} 后重试",
     color = SignalKit.paper.copy(alpha = 0.82f),
     fontFamily = SignalKit.sans,
     fontSize = 15.sp,
@@ -685,44 +759,54 @@ private class SignalControlRow(
   val onClick: () -> Unit,
 )
 
-private fun signalControlRow(state: HatchUiState, actions: TunnelActions): SignalControlRow {
+private fun signalControlRow(
+  state: HatchUiState,
+  actions: TunnelActions,
+  hasProfiles: Boolean,
+): SignalControlRow {
+  if (!hasProfiles && !state.isDemo) {
+    return SignalControlRow("新建配置", "", "新建第一个 SSH 连接配置", true, false, actions::openSettings)
+  }
   val tunnel = state.tunnel
   val phase = tunnel.phase
   val error = tunnel.error
   val local = tunnel.localUrl.removePrefix("http://").removePrefix("https://")
   return when (phase) {
-    Phase.NEEDS_AUTH ->
-      SignalControlRow("CONTINUE", "", "Continue in the browser", true, false, actions::reauthenticate)
     Phase.ERROR ->
       if (error?.retryable != false) {
-        SignalControlRow("RETRY", "", "Retry the connection", true, false, actions::retryNow)
+        SignalControlRow("重试", "", "重新连接", true, false, actions::retryNow)
       } else {
-        SignalControlRow("SETTINGS", "", "Open settings", true, false, actions::openSettings)
+        SignalControlRow("设置", "", "打开设置", true, false, actions::openSettings)
       }
     Phase.RETRYING ->
       SignalControlRow(
-        "RETRY",
-        Fmt.countdown(tunnel.retryRemainingMs).uppercase(),
-        "Retry now",
+        "重试",
+        Fmt.countdown(tunnel.retryRemainingMs),
+        "立即重试",
         true,
         false,
         actions::retryNow,
       )
     Phase.CONNECTED, Phase.DEGRADED ->
-      SignalControlRow("CLOSE", local, "Close the local forward", tunnel.canToggle, true, actions::toggleTunnel)
+      SignalControlRow("断开", local, "关闭本地端口转发", tunnel.canToggle, true, actions::toggleTunnel)
     // While the carrier is coming up, the honest action is to stop it, not to open again.
-    Phase.CHECKING, Phase.AUTHENTICATING, Phase.CONNECTING, Phase.WAITING_FOR_NETWORK ->
-      SignalControlRow("STOP", local, "Stop the connection", tunnel.canToggle, false, actions::toggleTunnel)
+    Phase.CHECKING, Phase.CONNECTING, Phase.WAITING_FOR_NETWORK ->
+      SignalControlRow("停止", local, "停止连接", tunnel.canToggle, false, actions::toggleTunnel)
     Phase.STOPPING ->
-      SignalControlRow("CLOSE", local, "Close the local forward", false, false, actions::toggleTunnel)
+      SignalControlRow("断开", local, "关闭本地端口转发", false, false, actions::toggleTunnel)
     else ->
-      SignalControlRow("OPEN", local, "Open the local forward", tunnel.canToggle, false, actions::toggleTunnel)
+      SignalControlRow("连接", local, "开启本地端口转发", tunnel.canToggle, false, actions::toggleTunnel)
   }
 }
 
 @Composable
-private fun SignalControlBand(state: HatchUiState, actions: TunnelActions, compact: Boolean) {
-  val spec = signalControlRow(state, actions)
+private fun SignalControlBand(
+  state: HatchUiState,
+  actions: TunnelActions,
+  compact: Boolean,
+  hasProfiles: Boolean,
+) {
+  val spec = signalControlRow(state, actions, hasProfiles)
   val interaction = remember { MutableInteractionSource() }
   val pressed by interaction.collectIsPressedAsState()
   val background =
@@ -821,14 +905,14 @@ private fun SignalFooter(onCopyNotes: () -> Unit) {
           .heightIn(min = 48.dp)
           .clickable(
             role = Role.Button,
-            onClickLabel = "Copy diagnostic notes",
+            onClickLabel = "复制诊断信息",
             onClick = onCopyNotes,
           )
           .padding(horizontal = 2.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Text(
-        text = "COPY NOTES",
+        text = "复制诊断信息",
         color = SignalKit.muted,
         fontFamily = SignalKit.sans,
         fontSize = 12.sp,

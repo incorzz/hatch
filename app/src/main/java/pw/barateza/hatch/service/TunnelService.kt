@@ -18,14 +18,62 @@ import pw.barateza.hatch.MainActivity
 import pw.barateza.hatch.R
 import pw.barateza.hatch.runtime.HatchRuntime
 
+/** Summary of a single active tunnel used to render the aggregated foreground notification. */
+data class ActiveTunnelNotice(
+  val profileId: String,
+  val displayName: String,
+  val localPort: Int,
+  val forwardLabel: String,
+)
+
+internal data class AggregatedNotificationContent(
+  val title: String,
+  val text: String,
+  val subText: String,
+  val stopActionLabel: String,
+)
+
+internal object TunnelServiceNotificationFormatter {
+  fun format(activeTunnels: List<ActiveTunnelNotice>): AggregatedNotificationContent {
+    if (activeTunnels.isEmpty()) {
+      return AggregatedNotificationContent(
+        title = "Hatch · 隧道运行中",
+        text = "本地转发服务运行中",
+        subText = "Hatch",
+        stopActionLabel = "断开连接",
+      )
+    }
+    if (activeTunnels.size == 1) {
+      val single = activeTunnels.first()
+      return AggregatedNotificationContent(
+        title = "Hatch · ${single.displayName}",
+        text = "本地转发地址 127.0.0.1:${single.localPort}",
+        subText = single.forwardLabel,
+        stopActionLabel = "断开连接",
+      )
+    }
+    val preview =
+      activeTunnels
+        .take(3)
+        .joinToString(" · ") { "${it.displayName}(:${it.localPort})" }
+    val suffix = if (activeTunnels.size > 3) " 等" else ""
+    return AggregatedNotificationContent(
+      title = "Hatch · ${activeTunnels.size} 条隧道运行中",
+      text = preview + suffix,
+      subText = "共 ${activeTunnels.size} 条本地端口转发",
+      stopActionLabel = "全部断开",
+    )
+  }
+}
+
 /**
- * Keeps the process (and therefore the SSH tunnel) alive in the background.
+ * Keeps the process (and all active SSH tunnels) alive in the background.
  *
- * - Visible, ongoing foreground notification showing the actual listening port with a Disconnect action.
- * - `START_STICKY` + persisted "desired" flag: if Android kills the process while the user wanted
- *   the tunnel up, the service is recreated and asks the controller to bring the engine back. If
- *   the user previously stopped the tunnel, a sticky restart exits immediately without acquiring a
- *   wake lock or posting a notification.
+ * - Visible, ongoing foreground notification aggregating one or more active tunnels, with a
+ *   Disconnect / Disconnect All action.
+ * - `START_STICKY` + persisted "desired" flag: if Android kills the process while one or more
+ *   tunnels were desired, the service is recreated and asks the controller to restore all desired
+ *   profiles. If the user stopped all tunnels, a sticky restart exits immediately.
  * - A partial wake lock keeps the CPU responsive for tunnel traffic while the screen is off.
  * - `specialUse` foreground type avoids Android 15+ dataSync six-hour FGS timeouts.
  */
@@ -40,8 +88,8 @@ class TunnelService : Service() {
     val manager = getSystemService(NotificationManager::class.java)
     manager.deleteNotificationChannel("hatch.tunnel")
     manager.createNotificationChannel(
-      NotificationChannel(CHANNEL_ID, "Tunnel", NotificationManager.IMPORTANCE_DEFAULT).apply {
-        description = "Ongoing Hatch tunnel; includes a Disconnect action"
+      NotificationChannel(CHANNEL_ID, "SSH 隧道", NotificationManager.IMPORTANCE_DEFAULT).apply {
+        description = "显示 Hatch 隧道运行状态，可直接断开连接"
         setShowBadge(false)
         setSound(null, null)
         enableVibration(false)
@@ -56,7 +104,7 @@ class TunnelService : Service() {
       StartDecision.STOP -> {
         if (intent?.action == ACTION_STOP) {
           prefs.edit { putBoolean(KEY_DESIRED, false) }
-          HatchRuntime.peek()?.stopTunnelFromService()
+          HatchRuntime.peek()?.stopAllTunnelsFromService()
           ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
         releaseWakeLock()
@@ -68,14 +116,35 @@ class TunnelService : Service() {
         val explicitPort =
           intent?.getIntExtra(EXTRA_LOCAL_PORT, -1)?.takeIf { it in 1..65535 }
         val explicitLabel = intent?.getStringExtra(EXTRA_LABEL)
+        val explicitTitle = intent?.getStringExtra(EXTRA_TITLE)
+        val explicitText = intent?.getStringExtra(EXTRA_TEXT)
+        val explicitSubText = intent?.getStringExtra(EXTRA_SUBTEXT)
+        val explicitStopLabel = intent?.getStringExtra(EXTRA_STOP_LABEL)
+
+        val fallbackPort = explicitPort ?: prefs.getInt(KEY_LOCAL_PORT, DEFAULT_LOCAL_PORT)
+        val fallbackLabel = explicitLabel ?: prefs.getString(KEY_LABEL, "127.0.0.1:$fallbackPort") ?: "127.0.0.1:$fallbackPort"
+        val title = explicitTitle ?: "Hatch · 隧道运行中"
+        val text = explicitText ?: "本地转发地址 127.0.0.1:$fallbackPort"
+        val subText = explicitSubText ?: fallbackLabel
+        val stopLabel = explicitStopLabel ?: "断开连接"
+
         prefs.edit {
           putBoolean(KEY_DESIRED, true)
-          if (explicitPort != null) putInt(KEY_LOCAL_PORT, explicitPort)
-          if (explicitLabel != null) putString(KEY_LABEL, explicitLabel)
+          putInt(KEY_LOCAL_PORT, fallbackPort)
+          putString(KEY_LABEL, fallbackLabel)
+          putString(KEY_TITLE, title)
+          putString(KEY_TEXT, text)
+          putString(KEY_SUBTEXT, subText)
+          putString(KEY_STOP_LABEL, stopLabel)
         }
-        val port = explicitPort ?: prefs.getInt(KEY_LOCAL_PORT, DEFAULT_LOCAL_PORT)
-        val label = explicitLabel ?: prefs.getString(KEY_LABEL, "127.0.0.1:$port") ?: "127.0.0.1:$port"
-        startForegroundCompat(port, label)
+        startForegroundCompat(
+          AggregatedNotificationContent(
+            title = title,
+            text = text,
+            subText = subText,
+            stopActionLabel = stopLabel,
+          ),
+        )
         acquireWakeLock()
         return START_STICKY
       }
@@ -83,24 +152,31 @@ class TunnelService : Service() {
       StartDecision.RESTART_STICKY -> {
         val port = prefs.getInt(KEY_LOCAL_PORT, DEFAULT_LOCAL_PORT)
         val label = prefs.getString(KEY_LABEL, "127.0.0.1:$port") ?: "127.0.0.1:$port"
-        startForegroundCompat(port, label)
+        val content =
+          AggregatedNotificationContent(
+            title = prefs.getString(KEY_TITLE, null) ?: "Hatch · 隧道运行中",
+            text = prefs.getString(KEY_TEXT, null) ?: "本地转发地址 127.0.0.1:$port",
+            subText = prefs.getString(KEY_SUBTEXT, null) ?: label,
+            stopActionLabel = prefs.getString(KEY_STOP_LABEL, null) ?: "断开连接",
+          )
+        startForegroundCompat(content)
         acquireWakeLock()
-        HatchRuntime.peek()?.ensureTunnelRunning()
+        HatchRuntime.peek()?.ensureDesiredTunnelsRunning()
         return START_STICKY
       }
     }
   }
 
-  private fun startForegroundCompat(localPort: Int, label: String) {
+  private fun startForegroundCompat(content: AggregatedNotificationContent) {
     ServiceCompat.startForeground(
       this,
       NOTIFICATION_ID,
-      buildNotification(localPort, label),
+      buildNotification(content),
       ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
     )
   }
 
-  private fun buildNotification(localPort: Int, label: String): Notification {
+  private fun buildNotification(content: AggregatedNotificationContent): Notification {
     val open =
       PendingIntent.getActivity(
         this,
@@ -117,9 +193,9 @@ class TunnelService : Service() {
       )
     return NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.drawable.ic_stat_hatch)
-      .setContentTitle("Hatch · tunnel running")
-      .setContentText("Local forward at 127.0.0.1:$localPort")
-      .setSubText(label)
+      .setContentTitle(content.title)
+      .setContentText(content.text)
+      .setSubText(content.subText)
       .setContentIntent(open)
       .setOngoing(true)
       .setOnlyAlertOnce(true)
@@ -128,7 +204,7 @@ class TunnelService : Service() {
       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
       .setCategory(NotificationCompat.CATEGORY_SERVICE)
       .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-      .addAction(0, "Disconnect", stop)
+      .addAction(0, content.stopActionLabel, stop)
       .build()
   }
 
@@ -165,13 +241,37 @@ class TunnelService : Service() {
     const val ACTION_STOP = "${BuildConfig.APPLICATION_ID}.STOP"
     const val EXTRA_LABEL = "label"
     const val EXTRA_LOCAL_PORT = "localPort"
+    const val EXTRA_TITLE = "title"
+    const val EXTRA_TEXT = "text"
+    const val EXTRA_SUBTEXT = "subText"
+    const val EXTRA_STOP_LABEL = "stopLabel"
     private const val CHANNEL_ID = "hatch.tunnel.v2"
     private const val NOTIFICATION_ID = 41
     private const val PREFS_NAME = "hatch.service"
     private const val KEY_DESIRED = "desired"
     private const val KEY_LABEL = "label"
     private const val KEY_LOCAL_PORT = "localPort"
+    private const val KEY_TITLE = "title"
+    private const val KEY_TEXT = "text"
+    private const val KEY_SUBTEXT = "subText"
+    private const val KEY_STOP_LABEL = "stopLabel"
     private const val DEFAULT_LOCAL_PORT = 3080
+
+    fun buildStartIntent(
+      context: Context,
+      activeTunnels: List<ActiveTunnelNotice>,
+    ): Intent {
+      val content = TunnelServiceNotificationFormatter.format(activeTunnels)
+      val first = activeTunnels.firstOrNull()
+      return Intent(context, TunnelService::class.java)
+        .setAction(ACTION_START)
+        .putExtra(EXTRA_LOCAL_PORT, first?.localPort ?: DEFAULT_LOCAL_PORT)
+        .putExtra(EXTRA_LABEL, first?.forwardLabel ?: content.subText)
+        .putExtra(EXTRA_TITLE, content.title)
+        .putExtra(EXTRA_TEXT, content.text)
+        .putExtra(EXTRA_SUBTEXT, content.subText)
+        .putExtra(EXTRA_STOP_LABEL, content.stopActionLabel)
+    }
 
     internal fun decideStartAction(action: String?, desired: Boolean): StartDecision =
       when {
@@ -181,7 +281,7 @@ class TunnelService : Service() {
         else -> StartDecision.STOP
       }
 
-    /** Called when the user explicitly disconnects so a sticky restart won't reconnect. */
+    /** Called when all tunnels are stopped so a sticky restart won't reconnect. */
     fun markStopped(context: Context) {
       context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
         putBoolean(KEY_DESIRED, false)

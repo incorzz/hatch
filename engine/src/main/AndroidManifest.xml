@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-  <!-- The engine opens the Cloudflare Access WebSocket and a local forwarding listener. -->
   <uses-permission android:name="android.permission.INTERNET" />
   <!-- Used to pause retries while the device has no network and to label the connection type. -->
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />

@@ -7,22 +7,35 @@ import androidx.webkit.Profile
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlin.coroutines.resume
+
+/** Pure security policy governing concurrent unlocked business WebView sessions. */
+object WebViewIsolationPolicy {
+  /**
+   * RFC 6265 cookies are NOT port-isolated across `http://127.0.0.1:<port>`. Concurrent unlocked
+   * business sessions are permitted ONLY when WebView Multi-Profile is available so each profile
+   * gets its own isolated CookieManager and WebStorage.
+   */
+  fun allowConcurrentUnlockedSessions(multiProfileSupported: Boolean): Boolean =
+    multiProfileSupported
+}
 
 /**
- * Isolates WebView cookies and DOM storage between the Cloudflare Access sign-in flow and the
- * in-app fullscreen business page using AndroidX WebKit Multi-Profile (`ProfileStore`).
- *
- * Each surface uses its own named profile so clearing [AUTH_PROFILE] after capturing a Cloudflare
- * JWT can never wipe the business session in [BUSINESS_PROFILE], and switching business targets
- * cleanly wipes [BUSINESS_PROFILE] without side effects.
+ * Manages per-profile WebView Multi-Profile storage (`hatch-business-<profileId>`) so concurrent
+ * loopback tunnels on different `127.0.0.1` ports never share session cookies or WebStorage.
  */
 object WebViewProfiles {
-  const val BUSINESS_PROFILE = "hatch-business"
-  const val AUTH_PROFILE = "hatch-cf-auth"
+  const val LEGACY_BUSINESS_PROFILE = "hatch-business"
+  private const val BUSINESS_PROFILE_PREFIX = "hatch-business-"
+
+  fun profileNameFor(profileId: String): String {
+    val sanitized = profileId.trim().replace(Regex("[^A-Za-z0-9._-]"), "_")
+    require(sanitized.isNotEmpty()) { "profileId must not be blank" }
+    return "$BUSINESS_PROFILE_PREFIX$sanitized"
+  }
 
   fun isMultiProfileSupported(): Boolean =
     runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) }.getOrDefault(false)
@@ -68,9 +81,9 @@ object WebViewProfiles {
     }
   }
 
-  /** Clears cookies, WebStorage, cache, and history for the business profile. */
-  fun clearBusinessSession(webView: WebView? = null) {
-    clearProfileData(BUSINESS_PROFILE)
+  /** Clears cookies, WebStorage, cache, and history for the specified business profile. */
+  fun clearBusinessSession(profileName: String, webView: WebView? = null) {
+    clearProfileData(profileName)
     runCatching {
       webView?.stopLoading()
       webView?.clearCache(true)
@@ -80,15 +93,32 @@ object WebViewProfiles {
   }
 
   /**
-   * Writes one or more `Set-Cookie` header values into [BUSINESS_PROFILE] and flushes storage
-   * before returning, ensuring the first `WebView.loadUrl` sees the committed session cookies.
+   * Clears and deletes a profile's backing WebView Multi-Profile directory when a Hatch profile is
+   * permanently deleted. Call only after destroying any live WebView bound to [profileName].
+   */
+  fun deleteProfile(profileName: String) {
+    clearProfileData(profileName)
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+      runCatching { ProfileStore.getInstance().deleteProfile(profileName) }
+    }
+  }
+
+  /** Clears the pre-multi-profile single business profile if present on upgrade. */
+  fun clearLegacyBusinessSession() {
+    deleteProfile(LEGACY_BUSINESS_PROFILE)
+  }
+
+  /**
+   * Writes one or more `Set-Cookie` header values into [profileName] and flushes storage before
+   * returning, ensuring the first `WebView.loadUrl` sees the committed session cookies.
    */
   suspend fun setBusinessCookies(
+    profileName: String,
     originUrl: String,
     setCookieHeaders: List<String>,
   ) =
     withContext(Dispatchers.Main.immediate) {
-      val cookies = cookieManager(BUSINESS_PROFILE)
+      val cookies = cookieManager(profileName)
       cookies.setAcceptCookie(true)
       for (header in setCookieHeaders) {
         if (header.isBlank()) continue

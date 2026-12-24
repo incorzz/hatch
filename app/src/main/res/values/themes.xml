@@ -8,8 +8,4 @@
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
     </style>
 
-    <style name="Theme.Hatch.Auth" parent="Theme.Hatch">
-        <item name="android:windowBackground">@color/hatch_launch_background</item>
-    </style>
-
 </resources>

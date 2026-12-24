@@ -236,7 +236,7 @@ private fun Identity(state: HatchUiState) {
 @Composable
 private fun AccessRow(state: HatchUiState, stacked: Boolean = false) {
   val config = state.config
-  val access = accessLine(config.useCloudflareAccess, config.authMode)
+  val access = accessLine(config.authMode)
   val network = state.tunnel.networkType
   if (stacked) {
     Column {
@@ -371,11 +371,6 @@ private fun Lamp(phase: Phase) {
 private fun Middle(state: HatchUiState, actions: TunnelActions) {
   val tunnel = state.tunnel
   when (tunnel.phase) {
-    Phase.NEEDS_AUTH ->
-      Notice(
-        headline = "Email code",
-        detail = "Cloudflare Access wants a sign-in. A one-time code is sent to your inbox.",
-      )
     Phase.ERROR -> {
       val error = tunnel.error
       Column {
@@ -424,7 +419,6 @@ private fun Middle(state: HatchUiState, actions: TunnelActions) {
       }
     }
     Phase.CHECKING,
-    Phase.AUTHENTICATING,
     Phase.CONNECTING,
     Phase.WAITING_FOR_NETWORK,
     Phase.STOPPING,
@@ -682,9 +676,8 @@ private fun TextLink(
 // State mapping
 // ---------------------------------------------------------------------------
 
-private fun accessLine(access: Boolean, mode: SshAuthMode): String =
+private fun accessLine(mode: SshAuthMode): String =
   when {
-    access -> "Cloudflare Access · email code"
     mode == SshAuthMode.PASSWORD -> "Direct SSH · password"
     else -> "Direct SSH · key"
   }
@@ -693,9 +686,7 @@ private fun phaseWord(phase: Phase): String =
   when (phase) {
     Phase.IDLE -> "Sealed"
     Phase.CHECKING -> "Checking"
-    Phase.NEEDS_AUTH -> "Sign-in"
     Phase.NEEDS_HOST_KEY -> "Unverified"
-    Phase.AUTHENTICATING -> "Checking"
     Phase.CONNECTING -> "Opening"
     Phase.CONNECTED -> "Live"
     Phase.DEGRADED -> "Thin"
@@ -715,7 +706,6 @@ private fun stateWordColor(phase: Phase): Color =
 private fun busyWord(phase: Phase): String =
   when (phase) {
     Phase.CHECKING -> "Looking"
-    Phase.AUTHENTICATING -> "Verifying"
     Phase.CONNECTING -> "Opening"
     Phase.WAITING_FOR_NETWORK -> "Offline"
     Phase.STOPPING -> "Closing"
@@ -725,8 +715,7 @@ private fun busyWord(phase: Phase): String =
 
 private fun busyDetail(tunnel: TunnelState): String =
   when (tunnel.phase) {
-    Phase.CHECKING -> "Reading the endpoint and any code kept from last time."
-    Phase.AUTHENTICATING -> "The edge is checking the code."
+    Phase.CHECKING -> "Checking the SSH endpoint."
     Phase.CONNECTING -> "The transport is open. Walking through to the service."
     Phase.WAITING_FOR_NETWORK -> "This phone has no network. It resumes on its own."
     Phase.STOPPING -> "Releasing the local port."
@@ -738,9 +727,7 @@ private fun keyLabel(tunnel: TunnelState): String =
   when (tunnel.phase) {
     Phase.IDLE -> "Open"
     Phase.CHECKING -> "Checking"
-    Phase.NEEDS_AUTH -> "Continue in browser"
     Phase.NEEDS_HOST_KEY -> "Waiting for approval"
-    Phase.AUTHENTICATING -> "Verifying"
     Phase.CONNECTING -> "Opening"
     Phase.CONNECTED, Phase.DEGRADED -> "Close"
     Phase.RETRYING, Phase.WAITING_FOR_NETWORK -> "Stop"
@@ -755,20 +742,17 @@ private fun keyHint(tunnel: TunnelState): String =
     Phase.RETRYING, Phase.WAITING_FOR_NETWORK -> "Tap to cancel"
     Phase.ERROR ->
       if (tunnel.error?.retryable == false) "Change key or port" else "Tap to retry"
-    Phase.NEEDS_AUTH -> "Opens sign-in"
     else -> ""
   }
 
 private fun keyEnabled(phase: Phase): Boolean =
   phase != Phase.CHECKING &&
-    phase != Phase.AUTHENTICATING &&
     phase != Phase.CONNECTING &&
     phase != Phase.STOPPING &&
     phase != Phase.NEEDS_HOST_KEY
 
 private fun keyAction(tunnel: TunnelState, actions: TunnelActions): () -> Unit =
   when (tunnel.phase) {
-    Phase.NEEDS_AUTH -> actions::reauthenticate
     Phase.ERROR -> if (tunnel.error?.retryable == false) actions::openSettings else actions::retryNow
     else -> actions::toggleTunnel
   }

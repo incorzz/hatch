@@ -211,7 +211,6 @@ private fun StatusStrip(state: HatchUiState, skin: GridSkin) {
   val tunnel = state.tunnel
   val network =
     if (tunnel.phase == Phase.WAITING_FOR_NETWORK) "NO CARRIER" else tunnel.networkType.uppercase()
-  val access = if (state.config.useCloudflareAccess) "CF ACCESS" else "DIRECT SSH"
   Row(Modifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
     StripSegment(Modifier.weight(1f)) {
       Box(
@@ -228,7 +227,7 @@ private fun StatusStrip(state: HatchUiState, skin: GridSkin) {
     StripDivider()
     StripSegment(Modifier.weight(1f)) { Micro(network, alpha = 0.52f) }
     StripDivider()
-    StripSegment(Modifier.weight(1f)) { Micro(access, alpha = 0.52f) }
+    StripSegment(Modifier.weight(1f)) { Micro("DIRECT SSH", alpha = 0.52f) }
   }
 }
 
@@ -264,7 +263,6 @@ private fun Footer(state: HatchUiState) {
 private fun PhasePanel(state: HatchUiState, actions: TunnelActions, skin: GridSkin) {
   when (state.tunnel.phase) {
     Phase.CONNECTED, Phase.DEGRADED -> LiveActions(actions)
-    Phase.NEEDS_AUTH, Phase.AUTHENTICATING -> AuthPanel(state, actions, skin)
     Phase.RETRYING, Phase.WAITING_FOR_NETWORK -> RetryPanel(state, actions, skin)
     Phase.ERROR -> FaultPanel(state, actions, skin)
     else -> NoteStrip(note = phaseNote(state), accent = skin.accent)
@@ -287,42 +285,6 @@ private fun LiveActions(actions: TunnelActions) {
       filled = false,
       contentDescription = "Copy diagnostics to the clipboard",
     )
-  }
-}
-
-@Composable
-private fun AuthPanel(state: HatchUiState, actions: TunnelActions, skin: GridSkin) {
-  val authenticating = state.tunnel.phase == Phase.AUTHENTICATING
-  Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).border(1.dp, GridColors.rule)) {
-    AccentRule(skin.accent)
-    Column(Modifier.padding(10.dp)) {
-      Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(5.dp).background(skin.accent))
-        Spacer(Modifier.width(7.dp))
-        Micro(if (authenticating) "VALIDATING TOKEN" else "SECURE CHANNEL REQUIRED", alpha = 0.78f)
-        Spacer(Modifier.weight(1f))
-        Micro("CF ACCESS", alpha = 0.32f, letterSpacing = 0.8.sp)
-      }
-      Spacer(Modifier.height(6.dp))
-      Text(
-        text =
-          if (authenticating) {
-            "The Access token returned from the browser is being validated. The dial resumes on its own."
-          } else {
-            "Cloudflare Access emails a one-time code for ${state.config.host}."
-          },
-        style = GridProse,
-        color = GridColors.ink.copy(alpha = 0.62f),
-      )
-      Spacer(Modifier.height(8.dp))
-      PanelButton(
-        label = if (authenticating) "REOPEN SIGN-IN ↗" else "SIGN IN ↗",
-        onClick = actions::reauthenticate,
-        accent = skin.accent,
-        modifier = Modifier.fillMaxWidth(),
-        contentDescription = "Sign in to Cloudflare Access",
-      )
-    }
   }
 }
 
@@ -578,16 +540,13 @@ private fun ForwardRow(forwardLabel: String) {
  *
  * Short phases are padded up to five slots with real session parameters (AUTH /
  * BACKOFF / KEEPALIVE / LOCAL) so the panel always ends on a deliberate block.
- * The tall action phases (sign-in / fault) keep only their real events so their
+ * The fault panel keeps only real events so its
  * cards and the footer always fit without scrolling the ledger.
  */
 @Composable
 private fun SessionLog(state: HatchUiState) {
   val logs = state.tunnel.logs
-  val tallPanel =
-    state.tunnel.phase == Phase.NEEDS_AUTH ||
-      state.tunnel.phase == Phase.AUTHENTICATING ||
-      state.tunnel.phase == Phase.ERROR
+  val tallPanel = state.tunnel.phase == Phase.ERROR
   val slots = if (tallPanel) logs.size.coerceIn(1, 2) else 5
   val shown = logs.takeLast(slots)
   val preamble = logPreamble(state)
@@ -650,7 +609,7 @@ private fun RowScope.LogRow(stamp: String, level: LogLevel?, message: String, em
 private fun logPreamble(state: HatchUiState): List<String> {
   val config = state.config
   return listOf(
-    "AUTH ${config.authMode.name} · CF ACCESS ${if (config.useCloudflareAccess) "ON" else "OFF"}",
+    "AUTH ${config.authMode.name}",
     String.format(
       Locale.US,
       "BACKOFF %.1fs → %ds · MAX %d",
@@ -876,9 +835,7 @@ private fun dialDescription(state: HatchUiState): String {
   return when (tunnel.phase) {
     Phase.IDLE -> "Tunnel control, idle. Double tap to connect."
     Phase.CHECKING -> "Tunnel control, checking endpoint. Double tap to cancel."
-    Phase.NEEDS_AUTH -> "Tunnel control, Cloudflare Access sign-in required. Double tap to sign in."
     Phase.NEEDS_HOST_KEY -> "Tunnel control, new SSH host key needs approval."
-    Phase.AUTHENTICATING -> "Tunnel control, validating the access token."
     Phase.CONNECTING -> "Tunnel control, connecting the SSH forward."
     Phase.CONNECTED ->
       "Tunnel control, link live, ${Fmt.qualityLabel(tunnel.quality)} quality. Double tap to disconnect."

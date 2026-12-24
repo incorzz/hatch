@@ -8,12 +8,12 @@ class DiagnosticsRedactorTest {
   @Test
   fun tokenUrlAndJwtAreRedacted() {
     val jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.signature12345"
-    val input = "open http://127.0.0.1:3080/?token=example-token-123\nCookie: CF_Authorization=$jwt"
+    val input = "open http://127.0.0.1:3080/?token=example-token-123\nCookie: hatch_session=$jwt"
     val output = DiagnosticsRedactor.redact(input)
     assertFalse(output.contains("example-token-123"))
     assertFalse(output.contains(jwt))
     assertTrue(output.contains("token=<redacted>"))
-    assertTrue(output.contains("CF_Authorization=<redacted>"))
+    assertTrue(output.contains("hatch_session=<redacted>"))
   }
 
   @Test

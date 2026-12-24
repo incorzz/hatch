@@ -28,10 +28,6 @@ private object NoopActions : TunnelActions {
   override fun retryNow() = Unit
   override fun openLocalUrl() = Unit
   override fun openSettings() = Unit
-  override fun reauthenticate() = Unit
-  override fun connectAnyway() = Unit
-  override fun dismissTailscalePrompt() = Unit
-  override fun openTailscale() = Unit
   override fun trustHostKey() = Unit
   override fun cancelHostKey() = Unit
   override fun copyDiagnostics() = Unit
@@ -67,11 +63,6 @@ fun AuroraConnectedPreview() = PreviewFrame(Variant.AURORA, Phase.CONNECTED)
 fun AuroraRetryingPreview() = PreviewFrame(Variant.AURORA, Phase.RETRYING, Quality.POOR)
 
 @PreviewTest
-@Preview(name = "aurora-auth", device = PHONE, showBackground = true)
-@Composable
-fun AuroraAuthPreview() = PreviewFrame(Variant.AURORA, Phase.NEEDS_AUTH)
-
-@PreviewTest
 @Preview(name = "aurora-error", device = PHONE, showBackground = true)
 @Composable
 fun AuroraErrorPreview() = PreviewFrame(Variant.AURORA, Phase.ERROR)
@@ -92,11 +83,6 @@ fun GridConnectedPreview() = PreviewFrame(Variant.GRID, Phase.CONNECTED)
 @Preview(name = "grid-retrying", device = PHONE, showBackground = true)
 @Composable
 fun GridRetryingPreview() = PreviewFrame(Variant.GRID, Phase.RETRYING, Quality.POOR)
-
-@PreviewTest
-@Preview(name = "grid-auth", device = PHONE, showBackground = true)
-@Composable
-fun GridAuthPreview() = PreviewFrame(Variant.GRID, Phase.NEEDS_AUTH)
 
 @PreviewTest
 @Preview(name = "grid-error", device = PHONE, showBackground = true)
@@ -121,19 +107,9 @@ fun TactileConnectedPreview() = PreviewFrame(Variant.TACTILE, Phase.CONNECTED)
 fun TactileConnectedShortPreview() = PreviewFrame(Variant.TACTILE, Phase.CONNECTED)
 
 @PreviewTest
-@Preview(name = "tactile-auth-short", device = "spec:width=1080px,height=2240px,dpi=420", showBackground = true)
-@Composable
-fun TactileAuthShortPreview() = PreviewFrame(Variant.TACTILE, Phase.NEEDS_AUTH)
-
-@PreviewTest
 @Preview(name = "tactile-retrying", device = PHONE, showBackground = true)
 @Composable
 fun TactileRetryingPreview() = PreviewFrame(Variant.TACTILE, Phase.RETRYING, Quality.POOR)
-
-@PreviewTest
-@Preview(name = "tactile-auth", device = PHONE, showBackground = true)
-@Composable
-fun TactileAuthPreview() = PreviewFrame(Variant.TACTILE, Phase.NEEDS_AUTH)
 
 @PreviewTest
 @Preview(name = "tactile-error", device = PHONE, showBackground = true)

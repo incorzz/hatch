@@ -18,9 +18,6 @@ interface TunnelEngine {
 
   fun stop()
 
-  /**
-   * Called by the UI after a Cloudflare Access browser login succeeded.
-   * [jwt] is the raw `CF_Authorization` JWT.
-   */
-  fun submitAccessToken(jwt: String)
+  /** Releases long-lived background scopes when a profile engine is permanently removed. */
+  fun dispose() = stop()
 }

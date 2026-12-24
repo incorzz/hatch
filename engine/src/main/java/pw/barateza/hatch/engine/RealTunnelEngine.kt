@@ -3,14 +3,11 @@ package pw.barateza.hatch.engine
 import android.content.Context
 import android.util.Log
 import com.jcraft.jsch.JSch
-import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.Session
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Arrays
-import java.util.concurrent.TimeUnit
-import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -18,7 +15,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -31,11 +27,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.OkHttpClient
-import okhttp3.Protocol
-import okhttp3.Request
 import pw.barateza.hatch.model.ErrorKind
 import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.HostKeyChallenge
@@ -50,47 +42,17 @@ import pw.barateza.hatch.model.TunnelMetrics
 import pw.barateza.hatch.model.TunnelState
 
 /**
- * Real SSH-over-Cloudflare-Access tunnel.
+ * Direct SSH tunnel with a loopback port forward.
  *
  * The whole connect/retry lifecycle runs in a single IO coroutine; [start]/[stop] only mutate
  * fields and cancel/launch jobs, so callers (the Compose UI) are never blocked.
- *
- * Topology:
- *
- * ```
- * local app -> 127.0.0.1:3080 (JSch local forward listener)
- *           -> SSH session (JSch)
- *           -> DuctSocket (java.net.Socket over OkHttp WebSocket, Cf-Access-Token)
- *           -> wss://<host>/ (Cloudflare Access)
- *           -> sshd 127.0.0.1:3080
- * ```
  */
 class RealTunnelEngine(
   context: Context,
   private val networkMonitor: NetworkObserver = NetworkMonitor(context.applicationContext),
 ) : TunnelEngine {
 
-  private val appContext = context.applicationContext
-  private val tokenStore = AccessTokenStore(appContext)
-  private val hostKeyStore = HostKeyStore(appContext)
-
-  private val baseClient =
-    OkHttpClient.Builder()
-      .followRedirects(false)
-      .followSslRedirects(false)
-      // `cloudflared access ssh` upgrades over HTTP/1.1. WebSocket Upgrade headers are not
-      // meaningful on an h2 stream, so keep this client on HTTP/1.1.
-      .protocols(listOf(Protocol.HTTP_1_1))
-      .connectTimeout(DEFAULT_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-      .readTimeout(0, TimeUnit.MILLISECONDS)
-      .build()
-
-  /** Separate client for short HTTP requests (discovery + latency probes). */
-  private val probeClient =
-    baseClient.newBuilder()
-      .connectTimeout(PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-      .readTimeout(PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-      .build()
+  private val hostKeyStore = HostKeyStore(context.applicationContext)
 
   /** Survives per-start scopes; closes sessions/sockets without blocking UI callers. */
   private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -110,8 +72,6 @@ class RealTunnelEngine(
   @Volatile private var liveSession: Session? = null
   @Volatile private var liveSocket: Socket? = null
   @Volatile private var liveConnectedAtNanos: Long? = null
-  @Volatile private var authWaiter: CompletableDeferred<String>? = null
-  @Volatile private var authHost: String = ""
   @Volatile private var adaptiveDegraded: Boolean = false
 
   init {
@@ -149,9 +109,6 @@ class RealTunnelEngine(
       liveSession = null
       liveSocket = null
       liveConnectedAtNanos = null
-      runCatching { authWaiter?.cancel() }
-      authWaiter = null
-      authHost = ""
 
       this.config = config
       adaptiveDegraded = false
@@ -179,7 +136,6 @@ class RealTunnelEngine(
           maxAttempts = config.maxRetries,
           retryDelayMs = null,
           retryRemainingMs = null,
-          authUrl = null,
           hostKeyChallenge = null,
           error = null,
           connectedAtMillis = null,
@@ -211,8 +167,6 @@ class RealTunnelEngine(
       liveSession = null
       liveSocket = null
       liveConnectedAtNanos = null
-      runCatching { authWaiter?.cancel() }
-      authWaiter = null
 
       job?.cancel()
       job = null
@@ -224,7 +178,6 @@ class RealTunnelEngine(
           phase = Phase.STOPPING,
           retryDelayMs = null,
           retryRemainingMs = null,
-          authUrl = null,
           hostKeyChallenge = null,
         )
       }
@@ -238,7 +191,6 @@ class RealTunnelEngine(
       if (stopGeneration != generation) return@launch
 
       val sessionMs = sessionStartNanos?.let { (System.nanoTime() - it) / 1_000_000L }
-      baseClient.connectionPool.evictAll()
       mutableState.update { current ->
         current.copy(
           phase = Phase.IDLE,
@@ -246,7 +198,6 @@ class RealTunnelEngine(
           lastSessionMs = sessionMs ?: current.lastSessionMs,
           retryDelayMs = null,
           retryRemainingMs = null,
-          authUrl = null,
           error = null,
           quality = Quality.UNKNOWN,
           metrics =
@@ -260,72 +211,28 @@ class RealTunnelEngine(
     }
   }
 
-  override fun submitAccessToken(jwt: String) {
-    val trimmed = jwt.trim()
-    val nowMillis = System.currentTimeMillis()
-    val expiresAtMillis = Jwt.expiryMillis(trimmed)
-    val currentGeneration = generation
-
-    if (trimmed.isEmpty() || expiresAtMillis == null) {
-      log(currentGeneration, LogLevel.WARN, "Ignoring malformed Cloudflare Access token")
-      updateState(currentGeneration) { state ->
-        if (state.phase == Phase.NEEDS_AUTH || state.phase == Phase.AUTHENTICATING) {
-          state.copy(
-            error =
-              TunnelError(
-                kind = ErrorKind.ACCESS_AUTH,
-                title = "Cloudflare Access login failed",
-                detail = "The captured CF_Authorization value is not a valid JWT. Sign in again.",
-                retryable = true,
-              ),
-          )
-        } else {
-          state
-        }
-      }
-      return
+  override fun dispose() {
+    val session: Session?
+    val socket: Socket?
+    synchronized(stateLock) {
+      generation += 1
+      session = liveSession
+      socket = liveSocket
+      liveSession = null
+      liveSocket = null
+      liveConnectedAtNanos = null
+      job?.cancel()
+      job = null
+      scope?.cancel()
+      scope = null
     }
-
-    if (expiresAtMillis <= nowMillis + TOKEN_SKEW_MS) {
-      log(currentGeneration, LogLevel.WARN, "Cloudflare Access token is expired; sign in again")
-      updateState(currentGeneration) { state ->
-        if (state.phase == Phase.NEEDS_AUTH || state.phase == Phase.AUTHENTICATING) {
-          state.copy(
-            error =
-              TunnelError(
-                kind = ErrorKind.ACCESS_AUTH,
-                title = "Cloudflare Access login expired",
-                detail = "The captured token has already expired. Sign in again.",
-                retryable = true,
-              ),
-          )
-        } else {
-          state
-        }
+    engineScope.cancel()
+    cleanupScope.launch {
+      try {
+        closeResourcesBlocking(session, socket)
+      } finally {
+        cleanupScope.cancel()
       }
-      return
-    }
-
-    val host = authHost.ifBlank { config.host }
-    tokenStore.save(host, trimmed)
-
-    val waiter = authWaiter
-    if (waiter != null && !waiter.isCompleted) {
-      updateState(currentGeneration) { state ->
-        if (state.phase == Phase.NEEDS_AUTH || state.phase == Phase.AUTHENTICATING) {
-          state.copy(phase = Phase.AUTHENTICATING, authUrl = null, error = null)
-        } else {
-          state
-        }
-      }
-      log(
-        currentGeneration,
-        LogLevel.INFO,
-        "Cloudflare Access token captured (expires in ${minutesUntil(expiresAtMillis, nowMillis)} min)",
-      )
-      waiter.complete(trimmed)
-    } else {
-      log(currentGeneration, LogLevel.INFO, "Cloudflare Access token cached for $host")
     }
   }
 
@@ -335,11 +242,7 @@ class RealTunnelEngine(
 
   private suspend fun runLoop(loopGeneration: Int) {
     val cfg = config
-    log(
-      loopGeneration,
-      LogLevel.INFO,
-      "Engine started (${if (cfg.useCloudflareAccess) "Cloudflare Access WebSocket" else "direct SSH"})",
-    )
+    log(loopGeneration, LogLevel.INFO, "Engine started (direct SSH)")
 
     validateConfig(cfg)?.let { error ->
       updateState(loopGeneration) { state ->
@@ -350,7 +253,6 @@ class RealTunnelEngine(
     }
 
     var attempt = 0
-    var forceReauth = false
     var isSwitchProbe = false
     var pendingSwitchNanos: Long? = null
     val history = ConnectionHistory()
@@ -402,13 +304,11 @@ class RealTunnelEngine(
         runAttemptWatchingNetwork(
           loopGeneration = loopGeneration,
           cfg = cfg,
-          forceReauth = forceReauth,
           attempt = attempt,
           isSwitchProbe = isSwitchProbe,
           startingNetwork = attemptNetwork,
           pendingSwitchNanos = pendingSwitchNanos,
           history = history,
-          onTokenObtained = { forceReauth = false },
           onConnected = {
             isSwitchProbe = false
             pendingSwitchNanos = null
@@ -424,7 +324,6 @@ class RealTunnelEngine(
           attempt = 0
           isSwitchProbe = false
           pendingSwitchNanos = null
-          baseClient.connectionPool.evictAll()
           updateState(loopGeneration) { it.copy(attempt = 0) }
           log(loopGeneration, LogLevel.WARN, "Default network lost; waiting for connectivity (attempt not consumed)")
           val restored = waitForNetwork(loopGeneration)
@@ -433,7 +332,6 @@ class RealTunnelEngine(
         }
 
         is AttemptOutcome.NetworkSwitched -> {
-          baseClient.connectionPool.evictAll()
           isSwitchProbe = true
           pendingSwitchNanos = outcome.status.changedAtNanos.takeIf { it > 0L } ?: System.nanoTime()
           log(
@@ -452,7 +350,6 @@ class RealTunnelEngine(
             attempt = 0
             isSwitchProbe = false
             pendingSwitchNanos = null
-            baseClient.connectionPool.evictAll()
             updateState(loopGeneration) { it.copy(attempt = 0) }
             log(
               loopGeneration,
@@ -466,7 +363,6 @@ class RealTunnelEngine(
 
           val currentNetwork = networkMonitor.status.value
           if (isDefaultNetworkReplacement(attemptNetwork, currentNetwork)) {
-            baseClient.connectionPool.evictAll()
             isSwitchProbe = true
             pendingSwitchNanos = currentNetwork.changedAtNanos.takeIf { it > 0L } ?: System.nanoTime()
             log(
@@ -488,7 +384,6 @@ class RealTunnelEngine(
                   phase = Phase.NEEDS_HOST_KEY,
                   attempt = 0,
                   hostKeyChallenge = HostKeyChallenge(failure.endpoint, failure.fingerprint),
-                  authUrl = null,
                   error = null,
                   retryDelayMs = null,
                   retryRemainingMs = null,
@@ -506,10 +401,10 @@ class RealTunnelEngine(
               val error =
                 TunnelError(
                   kind = ErrorKind.HOST_KEY,
-                  title = "The host key changed",
+                  title = "SSH 主机密钥已变更",
                   detail =
-                    "Expected ${failure.expected}, but ${failure.endpoint.securityLabel} presented ${failure.actual}. " +
-                      "Refusing to connect. If the server was rekeyed on purpose, forget the pin in Settings.",
+                    "已拒绝连接。请核实 ${failure.endpoint.securityLabel} 是否已按计划更换密钥，确认后再到设置中移除旧密钥。\n" +
+                      "原指纹：${failure.expected}\n新指纹：${failure.actual}",
                   retryable = false,
                 )
               updateState(loopGeneration) {
@@ -517,7 +412,6 @@ class RealTunnelEngine(
                   phase = Phase.ERROR,
                   error = error,
                   hostKeyChallenge = null,
-                  authUrl = null,
                   retryDelayMs = null,
                   retryRemainingMs = null,
                 )
@@ -529,31 +423,12 @@ class RealTunnelEngine(
 
           val classification = ErrorClassifier.classify(failure)
           when (classification.action) {
-            FailureAction.NEEDS_AUTH -> {
-              tokenStore.clear(cfg.host)
-              // A rejected token is not a failed connection attempt.
-              if (!wasSwitchProbe) {
-                attempt = (attempt - 1).coerceAtLeast(0)
-              }
-              forceReauth = true
-              updateState(loopGeneration) {
-                it.copy(phase = Phase.CHECKING, attempt = attempt, authUrl = null, error = null)
-              }
-              log(
-                loopGeneration,
-                LogLevel.WARN,
-                "Cloudflare Access rejected the token (${detailOf(failure)}); re-authenticating without consuming an attempt",
-              )
-              continue
-            }
-
             FailureAction.FATAL -> {
               val error = classification.toTunnelError(failure, retryable = false)
               updateState(loopGeneration) {
                 it.copy(
                   phase = Phase.ERROR,
                   error = error,
-                  authUrl = null,
                   retryDelayMs = null,
                   retryRemainingMs = null,
                 )
@@ -608,7 +483,6 @@ class RealTunnelEngine(
                   pendingSwitchNanos = restored.changedAtNanos.takeIf { it > 0L }
                 }
                 is RetryWaitResult.NetworkSwitched -> {
-                  baseClient.connectionPool.evictAll()
                   isSwitchProbe = true
                   pendingSwitchNanos = waitResult.status.changedAtNanos.takeIf { it > 0L } ?: System.nanoTime()
                   log(
@@ -628,13 +502,11 @@ class RealTunnelEngine(
   private suspend fun runAttemptWatchingNetwork(
     loopGeneration: Int,
     cfg: TunnelConfig,
-    forceReauth: Boolean,
     attempt: Int,
     isSwitchProbe: Boolean,
     startingNetwork: NetworkStatus,
     pendingSwitchNanos: Long?,
     history: ConnectionHistory,
-    onTokenObtained: () -> Unit,
     onConnected: () -> Unit,
     onStable: () -> Unit,
   ): AttemptOutcome {
@@ -645,15 +517,6 @@ class RealTunnelEngine(
       val attemptJob =
         launch {
           try {
-            val token =
-              if (cfg.useCloudflareAccess) {
-                val obtained = obtainToken(loopGeneration, cfg, forceReauth)
-                onTokenObtained()
-                obtained
-              } else {
-                null
-              }
-
             updateState(loopGeneration) { it.copy(phase = Phase.CONNECTING) }
             log(
               loopGeneration,
@@ -668,7 +531,6 @@ class RealTunnelEngine(
             connectAndServe(
               connectGeneration = loopGeneration,
               cfg = cfg,
-              token = token,
               pendingSwitchNanos = pendingSwitchNanos,
               history = history,
               onConnected = onConnected,
@@ -684,8 +546,6 @@ class RealTunnelEngine(
       val watcherJob =
         launch {
           networkMonitor.status.collect { current ->
-            // Do not interrupt an interactive Cloudflare Access browser sign-in flow.
-            if (mutableState.value.phase == Phase.NEEDS_AUTH) return@collect
             val shouldInterrupt =
               !current.online || isDefaultNetworkReplacement(startingNetwork, current)
             if (shouldInterrupt && networkEvent.complete(current)) {
@@ -796,89 +656,12 @@ class RealTunnelEngine(
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Auth
-  // ---------------------------------------------------------------------------------------------
-
-  private suspend fun obtainToken(
-    loopGeneration: Int,
-    cfg: TunnelConfig,
-    forceReauth: Boolean,
-  ): String? {
-    if (!forceReauth) {
-      val cached = tokenStore.load(cfg.host)
-      if (cached != null) {
-        if (Jwt.isUsable(cached, System.currentTimeMillis(), TOKEN_SKEW_MS)) {
-          val expiresAt = Jwt.expiryMillis(cached)
-          val suffix =
-            expiresAt?.let { " (expires in ${minutesUntil(it, System.currentTimeMillis())} min)" } ?: ""
-          log(loopGeneration, LogLevel.INFO, "Using cached Cloudflare Access token$suffix")
-          return cached
-        }
-        tokenStore.clear(cfg.host)
-        log(loopGeneration, LogLevel.WARN, "Cached Cloudflare Access token is expired or malformed; signing in again")
-      }
-    }
-
-    updateState(loopGeneration) { it.copy(phase = Phase.CHECKING) }
-
-    val loginUrl =
-      try {
-        withTimeout(DISCOVERY_TIMEOUT_MS) {
-          CloudflareAccess.discoverLoginUrl(probeClient, cfg.host, DISCOVERY_TIMEOUT_MS)
-        }
-      } catch (timeout: TimeoutCancellationException) {
-        throw IOException("Timed out discovering the Cloudflare Access login URL", timeout)
-      }
-
-    if (loginUrl == null) {
-      log(
-        loopGeneration,
-        LogLevel.WARN,
-        "Endpoint did not ask for Cloudflare Access; continuing without a token",
-      )
-      return null
-    }
-
-    val waiter = CompletableDeferred<String>()
-    synchronized(stateLock) {
-      authWaiter = waiter
-      authHost = cfg.host
-    }
-    updateState(loopGeneration) {
-      it.copy(
-        phase = Phase.NEEDS_AUTH,
-        authUrl = loginUrl,
-        error = null,
-        retryDelayMs = null,
-        retryRemainingMs = null,
-      )
-    }
-    log(loopGeneration, LogLevel.INFO, "Cloudflare Access login required; waiting for the browser login")
-
-    val jwt = waiter.await()
-    ensureCurrent(loopGeneration)
-
-    updateState(loopGeneration) {
-      it.copy(phase = Phase.AUTHENTICATING, authUrl = null, error = null)
-    }
-    val expiresAt = Jwt.expiryMillis(jwt)
-    log(
-      loopGeneration,
-      LogLevel.INFO,
-      "Cloudflare Access token accepted" +
-        (expiresAt?.let { " (expires in ${minutesUntil(it, System.currentTimeMillis())} min)" } ?: ""),
-    )
-    return jwt
-  }
-
-  // ---------------------------------------------------------------------------------------------
   // Connect + run a session
   // ---------------------------------------------------------------------------------------------
 
   private suspend fun connectAndServe(
     connectGeneration: Int,
     cfg: TunnelConfig,
-    token: String?,
     pendingSwitchNanos: Long?,
     history: ConnectionHistory,
     onConnected: () -> Unit,
@@ -892,20 +675,7 @@ class RealTunnelEngine(
 
     try {
       val transportStartedNanos = System.nanoTime()
-      val duct: DuctSocket?
-      if (cfg.useCloudflareAccess) {
-        val webSocketClient =
-          baseClient.newBuilder()
-            .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .pingInterval(currentWebSocketPingMs(), TimeUnit.MILLISECONDS)
-            .build()
-        duct = CloudflareAccess.openTunnel(webSocketClient, cfg.host, token, connectTimeoutMs)
-        socket = duct
-      } else {
-        socket = openDirectSocket(endpoint, connectTimeoutMs)
-        duct = null
-      }
+      socket = openDirectSocket(endpoint, connectTimeoutMs)
       liveSocket = socket
       ensureCurrent(connectGeneration)
 
@@ -913,14 +683,10 @@ class RealTunnelEngine(
       log(
         connectGeneration,
         LogLevel.INFO,
-        if (cfg.useCloudflareAccess) {
-          "WebSocket transport established in ${transportMs}ms"
-        } else {
-          "Direct TCP transport (${endpoint.securityLabel}) established in ${transportMs}ms"
-        },
+        "Direct TCP transport (${endpoint.securityLabel}) established in ${transportMs}ms",
       )
 
-      val socketFactory = PreconnectedSocketFactory(requireNotNull(socket))
+      val socketFactory = PreconnectedSocketFactory(socket)
       val jsch = JSch()
       var privateKeyBytes: ByteArray? = null
       var passphraseBytes: ByteArray? = null
@@ -943,7 +709,7 @@ class RealTunnelEngine(
               // JSch can throw low-level parsing exceptions (including AIOOBE) for malformed PEM.
               // A bad key is a configuration error: never burn retries on it.
               throw ConfigException(
-                "The SSH private key could not be parsed (${failure.message ?: failure::class.java.simpleName}).",
+                "无法解析 SSH 私钥（${failure.message ?: failure::class.java.simpleName}）。",
               )
             }
           }
@@ -1014,29 +780,24 @@ class RealTunnelEngine(
       }
       history.everConnected = true
 
-      val initialRttMs = if (duct == null) transportMs else mutableState.value.metrics.rttMs
+      // Direct SSH uses the TCP connect time as its latency sample for this session.
+      val quality = QualityMapping.compute(transportMs, jitterMs = 0, keepaliveMisses = 0)
+
       updateState(connectGeneration) { state ->
         state.copy(
           phase = Phase.CONNECTED,
           connectedAtMillis = connectedAtMillis,
           localUrl = "http://127.0.0.1:$boundPort",
-          authUrl = null,
           error = null,
           retryDelayMs = null,
           retryRemainingMs = null,
           metrics =
             state.metrics.copy(
-              rttMs = initialRttMs,
+              rttMs = transportMs,
               keepaliveMisses = 0,
               lastSwitchReadyMs = switchReadyMs ?: state.metrics.lastSwitchReadyMs,
             ),
-          quality =
-            QualityMapping.compute(
-              initialRttMs,
-              state.metrics.jitterMs,
-              0,
-              networkMonitor.status.value.online,
-            ),
+          quality = quality,
         )
       }
       log(
@@ -1048,11 +809,10 @@ class RealTunnelEngine(
 
       monitorConnection(
         monitorGeneration = connectGeneration,
-        cfg = cfg,
         session = newSession,
-        socket = requireNotNull(socket),
-        duct = duct,
+        socket = socket,
         traffic = socketFactory,
+        quality = quality,
         connectedAtNanos = connectedAtNanos,
         onStable = onStable,
       )
@@ -1090,7 +850,7 @@ class RealTunnelEngine(
           )
         if (boundPort != cfg.localPort) {
           throw LocalPortException(
-            "Local forward bound to $boundPort instead of the requested fixed port ${cfg.localPort}",
+            "本地转发实际绑定了端口 $boundPort，与指定的固定端口 ${cfg.localPort} 不符",
           )
         }
         return boundPort
@@ -1109,7 +869,7 @@ class RealTunnelEngine(
         delay(delayMs)
       }
     }
-    throw lastError ?: LocalPortException("Unable to bind local port ${cfg.localPort}")
+    throw lastError ?: LocalPortException("无法绑定本地端口 ${cfg.localPort}")
   }
 
   private fun openDirectSocket(endpoint: HostEndpoint, timeoutMs: Long): Socket {
@@ -1127,16 +887,15 @@ class RealTunnelEngine(
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Live monitoring, metrics, adaptive quality
+  // Live monitoring, metrics, adaptive keepalive
   // ---------------------------------------------------------------------------------------------
 
   private suspend fun monitorConnection(
     monitorGeneration: Int,
-    cfg: TunnelConfig,
     session: Session,
     socket: Socket,
-    duct: DuctSocket?,
-    traffic: TrafficCounter,
+    traffic: PreconnectedSocketFactory,
+    quality: Quality,
     connectedAtNanos: Long,
     onStable: () -> Unit,
   ) {
@@ -1144,12 +903,8 @@ class RealTunnelEngine(
     var lastUp = traffic.bytesUp
     var lastDown = traffic.bytesDown
 
-    val initialMetrics = mutableState.value.metrics
-    var rttMs = initialMetrics.rttMs
-    var jitterMs = initialMetrics.jitterMs
-    var keepaliveMisses = 0
+    val targetPhase = if (quality == Quality.POOR) Phase.DEGRADED else Phase.CONNECTED
     var stableReported = false
-    var nextProbeAtNanos = System.nanoTime() + FIRST_PROBE_DELAY_MS * 1_000_000L
 
     while (true) {
       ensureCurrent(monitorGeneration)
@@ -1162,12 +917,7 @@ class RealTunnelEngine(
       if (!session.isConnected) {
         throw IOException("SSH session closed by the server")
       }
-      duct?.failureOrNull()?.let { throw it }
-      if (duct?.isClosed == true || socket.isClosed) {
-        throw IOException(
-          if (duct != null) "WebSocket transport closed" else "Direct TCP transport closed",
-        )
-      }
+      if (socket.isClosed) throw IOException("Direct TCP transport closed")
 
       val nowNanos = System.nanoTime()
       val up = traffic.bytesUp
@@ -1185,63 +935,21 @@ class RealTunnelEngine(
         log(monitorGeneration, LogLevel.INFO, "Connection stable for 45s; retry counter reset")
       }
 
-      // OkHttp's public WebSocket API cannot send ping frames or observe onPong (see README),
-      // so ongoing RTT is sampled with a tiny unauthenticated request to the same Access edge.
-      if (duct != null && nowNanos >= nextProbeAtNanos) {
-        nextProbeAtNanos = nowNanos + currentProbeIntervalMs() * 1_000_000L
-        val sample = measureEdgeRttMs(cfg.host)
-        if (sample != null) {
-          if (rttMs > 0L) {
-            jitterMs = ((jitterMs * 0.7) + abs(sample - rttMs) * 0.3).toLong()
-          }
-          rttMs = sample
-          if (keepaliveMisses > 0) {
-            log(monitorGeneration, LogLevel.INFO, "Latency probe recovered after $keepaliveMisses miss(es)")
-          }
-          keepaliveMisses = 0
-        } else {
-          keepaliveMisses += 1
-          log(
-            monitorGeneration,
-            LogLevel.WARN,
-            "Latency probe failed ($keepaliveMisses/${QualityMapping.MAX_KEEPALIVE_MISSES})",
-          )
-        }
-      }
-
-      val quality =
-        QualityMapping.compute(
-          rttMs = rttMs,
-          jitterMs = jitterMs,
-          keepaliveMisses = keepaliveMisses,
-          online = true,
-        )
-      val targetPhase = if (quality == Quality.POOR) Phase.DEGRADED else Phase.CONNECTED
-
       updateState(monitorGeneration) { state ->
         state.copy(
           phase = targetPhase,
           quality = quality,
           metrics =
             state.metrics.copy(
-              rttMs = rttMs,
-              jitterMs = jitterMs,
               bytesUp = up,
               bytesDown = down,
               throughputUpBps = upBps,
               throughputDownBps = downBps,
-              keepaliveMisses = keepaliveMisses,
             ),
         )
       }
 
       applyAdaptiveProfile(monitorGeneration, session, quality)
-
-      if (keepaliveMisses >= QualityMapping.MAX_KEEPALIVE_MISSES) {
-        throw IOException(
-          "Latency probes failed $keepaliveMisses times in a row; treating the link as lossy",
-        )
-      }
     }
   }
 
@@ -1260,8 +968,7 @@ class RealTunnelEngine(
         profileGeneration,
         LogLevel.WARN,
         "Quality POOR: adaptive profile enabled (keepalive ${DEGRADED_KEEPALIVE_SECONDS}s, " +
-          "probe ${DEGRADED_PROBE_INTERVAL_MS}ms, connect timeout ${DEGRADED_CONNECT_TIMEOUT_MS}ms; " +
-          "the shorter WebSocket ping interval applies on the next reconnect)",
+          "connect timeout ${DEGRADED_CONNECT_TIMEOUT_MS}ms)",
       )
     } else if (
       adaptiveDegraded &&
@@ -1283,35 +990,9 @@ class RealTunnelEngine(
     log(
       profileGeneration,
       LogLevel.INFO,
-      "Quality recovered: restoring configured keepalive (${config.keepAliveSeconds}s) and probe interval",
+      "Quality recovered: restoring configured keepalive (${config.keepAliveSeconds}s)",
     )
   }
-
-  private suspend fun measureEdgeRttMs(host: String): Long? {
-    val endpoint = CloudflareAccess.endpointUrl(host) ?: return null
-    val request =
-      Request.Builder()
-        .url(endpoint)
-        .get()
-        .header("User-Agent", CloudflareAccess.USER_AGENT)
-        .build()
-    val startedNanos = System.nanoTime()
-    return try {
-      val response = withTimeout(PROBE_TIMEOUT_MS) { probeClient.awaitCall(request) }
-      val elapsedMs = (System.nanoTime() - startedNanos) / 1_000_000L
-      // Drain the (tiny) redirect body so the connection can be reused by the next probe; the
-      // measured RTT stops at response headers.
-      runCatching { response.body.bytes() }
-      response.close()
-      elapsedMs
-    } catch (cancellation: CancellationException) {
-      if (!currentCoroutineContext().isActive) throw cancellation
-      null
-    } catch (_: Throwable) {
-      null
-    }
-  }
-
 
   // ---------------------------------------------------------------------------------------------
   // Profile helpers
@@ -1320,14 +1001,6 @@ class RealTunnelEngine(
   private fun currentKeepAliveMs(): Int =
     (if (adaptiveDegraded) DEGRADED_KEEPALIVE_SECONDS else config.keepAliveSeconds)
       .coerceAtLeast(0) * 1000
-
-  private fun currentWebSocketPingMs(): Long =
-    (if (adaptiveDegraded) DEGRADED_KEEPALIVE_SECONDS else config.keepAliveSeconds)
-      .coerceAtLeast(0)
-      .toLong() * 1000L
-
-  private fun currentProbeIntervalMs(): Long =
-    if (adaptiveDegraded) DEGRADED_PROBE_INTERVAL_MS else PROBE_INTERVAL_MS
 
   private fun currentConnectTimeoutMs(): Long =
     if (adaptiveDegraded) DEGRADED_CONNECT_TIMEOUT_MS else DEFAULT_CONNECT_TIMEOUT_MS
@@ -1363,47 +1036,24 @@ class RealTunnelEngine(
     return (text.ifBlank { failure::class.java.simpleName }).take(400)
   }
 
-  private fun minutesUntil(epochMillis: Long, nowMillis: Long): Long =
-    ((epochMillis - nowMillis) / 60_000L).coerceAtLeast(0L)
-
   // ---------------------------------------------------------------------------------------------
   // Lifecycle plumbing
   // ---------------------------------------------------------------------------------------------
 
   private fun abortLiveSocketAsync() {
     val socket = liveSocket ?: return
-    cleanupScope.launch {
-      runCatching {
-        if (socket is DuctSocket) {
-          socket.shutdownNow()
-        } else {
-          socket.close()
-        }
-      }
-    }
+    cleanupScope.launch { runCatching { socket.close() } }
   }
 
   private fun closeResourcesAsync(session: Session?, socket: Socket?): Job =
     cleanupScope.launch {
       runCatching { session?.disconnect() }
-      runCatching {
-        if (socket is DuctSocket) {
-          socket.shutdownNow()
-        } else {
-          socket?.close()
-        }
-      }
+      runCatching { socket?.close() }
     }
 
   private fun closeResourcesBlocking(session: Session?, socket: Socket?) {
     runCatching { session?.disconnect() }
-    runCatching {
-      if (socket is DuctSocket) {
-        socket.shutdownNow()
-      } else {
-        socket?.close()
-      }
-    }
+    runCatching { socket?.close() }
     if (liveSession === session) liveSession = null
     if (liveSocket === socket) liveSocket = null
   }
@@ -1459,15 +1109,9 @@ class RealTunnelEngine(
     const val MAX_LOG_LINES = 120
 
     const val SERVER_ALIVE_COUNT_MAX = 2
-    const val TOKEN_SKEW_MS = 60_000L
     const val STABLE_RESET_MS = 45_000L
     const val RETRY_TICK_MS = 250L
     const val MONITOR_TICK_MS = 1_000L
-    const val FIRST_PROBE_DELAY_MS = 3_000L
-    const val PROBE_INTERVAL_MS = 15_000L
-    const val DEGRADED_PROBE_INTERVAL_MS = 7_000L
-    const val PROBE_TIMEOUT_MS = 6_000L
-    const val DISCOVERY_TIMEOUT_MS = 12_000L
     const val DEFAULT_CONNECT_TIMEOUT_MS = 15_000L
     const val DEGRADED_CONNECT_TIMEOUT_MS = 25_000L
     const val DEGRADED_KEEPALIVE_SECONDS = 10

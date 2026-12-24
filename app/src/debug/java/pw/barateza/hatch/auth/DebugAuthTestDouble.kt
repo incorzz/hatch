@@ -124,7 +124,7 @@ object DebugAuthTestDouble {
         401,
         "Unauthorized",
         "application/json",
-        """{"error":"unknown_key","message":"Device keyId is not configured on test server"}""",
+        """{"error":"unknown_key","message":"测试服务器尚未配置此设备的 keyId"}""",
       )
       return
     }
@@ -142,7 +142,7 @@ object DebugAuthTestDouble {
     val challengeId = extractJsonString(body, "challengeId")
     val signatureB64Url = extractJsonString(body, "signature")
     if (keyId.isNullOrBlank() || challengeId.isNullOrBlank() || signatureB64Url.isNullOrBlank()) {
-      writeResponse(conn, 400, "Bad Request", "application/json", """{"message":"Missing fields"}""")
+      writeResponse(conn, 400, "Bad Request", "application/json", """{"message":"缺少必要字段"}""")
       return
     }
 
@@ -154,14 +154,14 @@ object DebugAuthTestDouble {
         401,
         "Unauthorized",
         "application/json",
-        """{"message":"Challenge expired or already used"}""",
+        """{"message":"登录质询已过期或已使用"}""",
       )
       return
     }
 
     val configured = keyProvider?.invoke()
     if (configured == null || configured.keyId != keyId) {
-      writeResponse(conn, 401, "Unauthorized", "application/json", """{"message":"Unknown key"}""")
+      writeResponse(conn, 401, "Unauthorized", "application/json", """{"message":"未知密钥"}""")
       return
     }
 
@@ -190,7 +190,7 @@ object DebugAuthTestDouble {
         401,
         "Unauthorized",
         "application/json",
-        """{"message":"Signature verification failed"}""",
+        """{"message":"签名验证失败"}""",
       )
       return
     }
@@ -229,7 +229,7 @@ object DebugAuthTestDouble {
         status = 302,
         reason = "Found",
         contentType = "text/plain",
-        body = "Redirecting to /auth/login",
+        body = "正在跳转到 /auth/login",
         extraHeaders = listOf("Location: /auth/login"),
       )
       return
@@ -238,11 +238,11 @@ object DebugAuthTestDouble {
     val html =
       """
       <!doctype html>
-      <html lang="en">
+      <html lang="zh-CN">
       <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width,initial-scale=1" />
-        <title>Hatch Debug Test App</title>
+        <title>Hatch 调试应用</title>
         <style>
           body { background:#101211; color:#f1f0ea; font-family:system-ui,sans-serif; margin:0; padding:20px; }
           .card { background:#191c1b; border:1px solid #2f332f; border-radius:12px; padding:16px; margin-bottom:14px; }
@@ -251,25 +251,25 @@ object DebugAuthTestDouble {
         </style>
       </head>
       <body>
-        <h2>Hatch Debug Auth Test Page</h2>
+        <h2>Hatch 登录测试</h2>
         <div class="card">
-          <div>Authenticated via ECDSA Keystore + BiometricPrompt + HttpOnly Cookie.</div>
-          <div id="sync" style="margin-top:8px;color:#c98a2e;">hatch-reconnected events: 0</div>
+          <div>已通过 Android Keystore（ECDSA）、BiometricPrompt 和 HttpOnly Cookie 完成认证。</div>
+          <div id="sync" style="margin-top:8px;color:#c98a2e;">hatch-reconnected 事件次数：0</div>
         </div>
         <div class="card">
-          <label for="draft">Unsaved input preservation check:</label>
-          <textarea id="draft" placeholder="Type text here and rotate / switch network..."></textarea>
+          <label for="draft">测试未保存的输入能否保留</label>
+          <textarea id="draft" placeholder="输入文字后旋转屏幕或切换网络…"></textarea>
         </div>
         <div class="card">
-          <a class="btn" href="/auth/login">Simulate 401 (/auth/login)</a>
-          <a class="btn" href="https://example.com/">Test blocked external link</a>
-          <button onclick="fetch('/auth/logout',{method:'POST'}).finally(()=>location.href='/auth/logged-out')">Web Logout</button>
+          <a class="btn" href="/auth/login">模拟 401 (/auth/login)</a>
+          <a class="btn" href="https://example.com/">测试外部链接拦截</a>
+          <button onclick="fetch('/auth/logout',{method:'POST'}).finally(()=>location.href='/auth/logged-out')">退出网页登录</button>
         </div>
         <script>
           let count = 0;
           window.addEventListener('hatch-reconnected', () => {
             count += 1;
-            document.getElementById('sync').textContent = 'hatch-reconnected events: ' + count;
+            document.getElementById('sync').textContent = 'hatch-reconnected 事件次数：' + count;
           });
         </script>
       </body>

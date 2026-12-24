@@ -7,7 +7,7 @@ bundles the following components; their licenses apply to those components.
 |---|---|---|---|
 | AndroidX / Jetpack Compose / Material 3 / Activity / Lifecycle | UI, runtime | Apache License 2.0 | https://developer.android.com/jetpack |
 | Kotlin standard library / kotlinx.coroutines | Language/runtime | Apache License 2.0 | https://kotlinlang.org/ |
-| OkHttp / Okio | WebSocket carrier, HTTP probes | Apache License 2.0 | https://square.github.io/okhttp/ |
+| OkHttp / Okio | Business authentication over HTTP | Apache License 2.0 | https://square.github.io/okhttp/ |
 | JSch (mwiede fork) | SSH client, local port forward | BSD 3-Clause | https://github.com/mwiede/jsch |
 | JUnit 4 | Tests only | Eclipse Public License 1.0 | https://junit.org/junit4/ |
 | Archivo | UI typeface (shipped identity) | SIL Open Font License 1.1 | https://fonts.google.com/specimen/Archivo |
@@ -19,9 +19,5 @@ bundles the following components; their licenses apply to those components.
 The Apache License 2.0 text is in [`LICENSE`](LICENSE). The JSch BSD text is in
 [`licenses/JSch-BSD.txt`](licenses/JSch-BSD.txt). The font license texts, including their
 copyright lines, are in [`licenses/fonts/`](licenses/fonts/).
-
-Cloudflare Access is a service, not a bundled component. Tailscale, if installed, is a separate
-application not distributed with Hatch. “Cloudflare”, “Tailscale”, and other names are trademarks
-of their respective owners; Hatch is not affiliated with or endorsed by them.
 
 If you redistribute Hatch, keep this notice and the upstream license texts with the APK/source.

@@ -8,6 +8,32 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
 import androidx.fragment.app.FragmentActivity
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import pw.barateza.hatch.BuildConfig
 import pw.barateza.hatch.auth.AuthPhase
 import pw.barateza.hatch.auth.AuthVerifyResult
@@ -24,96 +50,136 @@ import pw.barateza.hatch.auth.DeviceAuthKeyStore
 import pw.barateza.hatch.auth.HttpBusinessAuthClient
 import pw.barateza.hatch.auth.SignatureInitResult
 import pw.barateza.hatch.auth.SigningPurpose
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.withContext
 import pw.barateza.hatch.engine.HostKeyStore
 import pw.barateza.hatch.engine.TunnelEngine
 import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.Phase
 import pw.barateza.hatch.model.SshAuthMode
 import pw.barateza.hatch.model.TunnelConfig
+import pw.barateza.hatch.model.TunnelProfile
 import pw.barateza.hatch.model.TunnelState
+import pw.barateza.hatch.service.ActiveTunnelNotice
 import pw.barateza.hatch.service.TunnelService
+import pw.barateza.hatch.shortcut.ProfileShortcutSync
 import pw.barateza.hatch.ui.HatchUiState
 import pw.barateza.hatch.ui.TunnelActions
 import pw.barateza.hatch.ui.Variant
 import pw.barateza.hatch.ui.prototype.PrototypeOverrides
 import pw.barateza.hatch.ui.prototype.PrototypeSeed
 import pw.barateza.hatch.ui.web.BusinessOriginPolicy
+import pw.barateza.hatch.ui.web.BusinessWebViewPool
+import pw.barateza.hatch.ui.web.WebViewIsolationPolicy
 import pw.barateza.hatch.ui.web.WebViewProfiles
-import pw.barateza.hatch.runtime.tailscale.TailscaleCheck
-import pw.barateza.hatch.runtime.tailscale.TailscaleHosts
-import pw.barateza.hatch.runtime.tailscale.TailscalePreflight
+
+/** Summary row rendered in the workspace switcher sheet and top bar badges. */
+data class ProfileRuntimeSummary(
+  val profile: TunnelProfile,
+  val tunnel: TunnelState,
+  val auth: BusinessAuthState,
+  val businessOrigin: String?,
+  val hasRetainedPage: Boolean,
+) {
+  val isTunnelActive: Boolean get() = tunnel.isLive || tunnel.isBusy
+  val isUnlocked: Boolean get() = auth.isUnlocked && businessOrigin != null
+  val needsHostKeyApproval: Boolean get() = tunnel.phase == Phase.NEEDS_HOST_KEY && tunnel.hostKeyChallenge != null
+}
+
+/** Complete UI snapshot for a single profile (rendered by MainActivity or ShortcutWorkspaceActivity). */
+data class ProfileSessionUiState(
+  val profile: TunnelProfile,
+  val tunnel: TunnelState,
+  val auth: BusinessAuthState,
+  val businessOrigin: String?,
+  val businessVisible: Boolean,
+  val sessionEpoch: Long,
+  val autoPromptPending: Boolean,
+  val nowMillis: Long = System.currentTimeMillis(),
+)
+
+/** Settings modal routing in MainActivity: either editing one profile or global security settings. */
+sealed interface SettingsModalState {
+  data object Closed : SettingsModalState
+
+  data class EditProfile(
+    val profile: TunnelProfile,
+    val isNew: Boolean,
+  ) : SettingsModalState
+
+  data object GlobalSecurity : SettingsModalState
+}
+
+/** Debug-only loopback auth test session kept strictly separate from saved user profiles. */
+data class DebugAuthSessionState(
+  val originUrl: String,
+  val auth: BusinessAuthState,
+  val visible: Boolean,
+  val sessionEpoch: Long,
+  val autoPromptPending: Boolean,
+)
 
 /**
- * Single source of truth for the prototype: owns settings, engine selection
- * (simulated vs. real), the 1 Hz UI tick, and the small set of user actions the
- * variant screens can raise.
+ * Multi-profile concurrent session manager and single-queue foreground biometric coordinator.
+ *
+ * - Owns one isolated [TunnelEngine], [BusinessAuthState], and WebView Multi-Profile per saved
+ *   [TunnelProfile] so multiple tunnels and authenticated pages stay alive simultaneously.
+ * - Serializes foreground `BiometricPrompt` requests so two Activities or background-connected
+ *   tunnels never collide on system biometric dialogs.
+ * - Shares a single non-exportable Android Keystore ECDSA device signing key across all profiles.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class TunnelController(
   private val appContext: Context,
   private val realEngineFactory: (Context) -> TunnelEngine,
   private val authClient: BusinessAuthClient = HttpBusinessAuthClient(),
+  private val webViewPool: BusinessWebViewPool? = null,
+  private val shortcutSync: ProfileShortcutSync = ProfileShortcutSync.Noop,
+  private val multiProfileCheck: () -> Boolean = WebViewProfiles::isMultiProfileSupported,
 ) : TunnelActions {
+
+  private data class SlotRuntime(
+    val auth: BusinessAuthState,
+    val businessOrigin: String? = null,
+    val businessVisible: Boolean = false,
+    val sessionEpoch: Long = 0L,
+    val autoPromptPending: Boolean = false,
+    val sawInterruption: Boolean = false,
+    val lastWebRecoveryAtMillis: Long? = null,
+  )
+
+  private class ProfileSlot(
+    val profileId: String,
+    val engine: TunnelEngine,
+    val runtime: MutableStateFlow<SlotRuntime>,
+    var collectorJob: Job? = null,
+  )
+
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val settings = SettingsStore(appContext)
   private val hostKeys = HostKeyStore(appContext)
   private val deviceKeys = DeviceAuthKeyStore(appContext)
-  private val tailscale = TailscalePreflight(appContext)
   private val demoEngine = DemoTunnelEngine()
-  private val realEngine: TunnelEngine by lazy { realEngineFactory(appContext) }
 
-  private val _config = MutableStateFlow(settings.connectionConfig())
+  private val slots = linkedMapOf<String, ProfileSlot>()
+  private val _slotsRevision = MutableStateFlow(0L)
+
+  private val _profiles = MutableStateFlow<List<TunnelProfile>>(emptyList())
+  private val _activeProfileId = MutableStateFlow<String?>(null)
   private val _variant = MutableStateFlow(settings.variant)
-  private val _settingsOpen = MutableStateFlow(false)
-  private val _tailscalePrompt = MutableStateFlow<TailscaleCheck?>(null)
-  private val _businessOrigin = MutableStateFlow<String?>(null)
-  private val _businessVisible = MutableStateFlow(false)
-  private val _sessionEpoch = MutableStateFlow(0L)
-  private val _authState =
-    MutableStateFlow(
-      BusinessAuthState(
-        phase = AuthPhase.IDLE,
-        keyInfo = deviceKeys.currentKeyInfo(),
-        lockTimeoutMs = settings.lockTimeoutSeconds * 1_000L,
-      ),
-    )
-  private val _autoPromptPending = MutableStateFlow(false)
+  private val _settingsModal = MutableStateFlow<SettingsModalState>(SettingsModalState.Closed)
+  private val _switcherOpen = MutableStateFlow(false)
+  private val _demoConfig = MutableStateFlow<TunnelConfig?>(null)
+  private val _deviceKeyInfo = MutableStateFlow<DeviceAuthKeyInfo?>(deviceKeys.currentKeyInfo())
   private val _lockTimeoutSeconds = MutableStateFlow(settings.lockTimeoutSeconds)
   private val _invalidateOnBiometricEnrollment =
     MutableStateFlow(settings.invalidateOnBiometricEnrollment)
+  private val _debugAuthSession = MutableStateFlow<DebugAuthSessionState?>(null)
 
-  private var authJob: Job? = null
-  private var coldStartHandled = false
+  private var activeAuthJob: Job? = null
+  private var activeAuthTargetId: String? = null
+  private var mainColdStartHandled = false
   private var backgroundedAtMillis: Long? = null
-  private var debugServerOrigin: String? = null
-  private var lastWebRecoveryAtMillis: Long? = null
-  private var pendingConnect: TunnelConfig? = null
-  private var preflightJob: Job? = null
   private var settingsLoadJob: Job? = null
+  private var lastPublishedServiceNotices: List<ActiveTunnelNotice>? = null
 
   private val ticker =
     flow {
@@ -123,32 +189,86 @@ class TunnelController(
       }
     }
 
-  val ui: StateFlow<HatchUiState> =
-    combine(_config, _variant, _tailscalePrompt) { config, variant, tailscalePrompt ->
-        UiBase(config, variant, tailscalePrompt)
-      }
-      .flatMapLatest { base ->
-        val config = base.config
-        val engine = engineFor(config)
-        engine.state.flatMapLatest { tunnel ->
-          // The clock only runs while a value on screen changes every second: the session
-          // duration and the retry countdown. Idle, auth and terminal states emit once.
-          val ticking = tunnel.isLive || tunnel.phase == Phase.RETRYING
-          val clock = if (ticking) ticker else flowOf(System.currentTimeMillis())
-          clock.map { now ->
-            val effectiveTunnel =
-              if (tunnel.phase == Phase.IDLE) {
-                tunnel.copy(localUrl = config.localUrl)
-              } else {
-                tunnel
+  val profiles: StateFlow<List<TunnelProfile>> = _profiles.asStateFlow()
+  val activeProfileId: StateFlow<String?> = _activeProfileId.asStateFlow()
+  val settingsModal: StateFlow<SettingsModalState> = _settingsModal.asStateFlow()
+  val switcherOpen: StateFlow<Boolean> = _switcherOpen.asStateFlow()
+  val deviceKeyInfo: StateFlow<DeviceAuthKeyInfo?> = _deviceKeyInfo.asStateFlow()
+  val lockTimeoutSeconds: StateFlow<Int> = _lockTimeoutSeconds.asStateFlow()
+  val invalidateOnBiometricEnrollment: StateFlow<Boolean> =
+    _invalidateOnBiometricEnrollment.asStateFlow()
+  val debugAuthSession: StateFlow<DebugAuthSessionState?> = _debugAuthSession.asStateFlow()
+
+  val profileSummaries: StateFlow<List<ProfileRuntimeSummary>> =
+    combine(_profiles, _slotsRevision) { list, _ -> list }
+      .flatMapLatest { list ->
+        if (list.isEmpty()) {
+          flowOf(emptyList())
+        } else {
+          val perProfileFlows =
+            list.map { profile ->
+              val slot = ensureSlot(profile.id)
+              combine(
+                slot.engine.state,
+                slot.runtime,
+                webViewPool?.retainedIds ?: flowOf(emptySet()),
+              ) { tunnel, rt, retained ->
+                val effectiveTunnel =
+                  if (tunnel.phase == Phase.IDLE) {
+                    tunnel.copy(localUrl = profile.config.localUrl)
+                  } else {
+                    tunnel
+                  }
+                ProfileRuntimeSummary(
+                  profile = profile,
+                  tunnel = effectiveTunnel,
+                  auth = rt.auth,
+                  businessOrigin = rt.businessOrigin,
+                  hasRetainedPage = profile.id in retained,
+                )
               }
+            }
+          combine(perProfileFlows) { arr -> arr.toList() }
+        }
+      }
+      .stateIn(scope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+  val activeSession: StateFlow<ProfileSessionUiState?> =
+    _activeProfileId
+      .flatMapLatest { id ->
+        if (id == null) flowOf(null) else sessionFlow(id)
+      }
+      .stateIn(scope, SharingStarted.WhileSubscribed(5_000), null)
+
+  val ui: StateFlow<HatchUiState> =
+    combine(_demoConfig, _variant) { demo, variant -> demo to variant }
+      .flatMapLatest { (demo, variant) ->
+        if (demo != null) {
+          demoEngine.state.flatMapLatest { tunnel ->
+            val ticking = tunnel.isLive || tunnel.phase == Phase.RETRYING
+            val clock = if (ticking) ticker else flowOf(System.currentTimeMillis())
+            clock.map { now ->
+              val effectiveTunnel =
+                if (tunnel.phase == Phase.IDLE) tunnel.copy(localUrl = demo.localUrl) else tunnel
+              HatchUiState(
+                config = demo,
+                tunnel = effectiveTunnel,
+                variant = variant,
+                isDemo = true,
+                nowMillis = now,
+              )
+            }
+          }
+        } else {
+          activeSession.map { session ->
+            val config = session?.profile?.config ?: TunnelConfig()
+            val tunnel = session?.tunnel ?: TunnelState(localUrl = config.localUrl)
             HatchUiState(
               config = config,
-              tunnel = effectiveTunnel,
-              variant = base.variant,
-              isDemo = config.demoMode,
-              nowMillis = now,
-              tailscalePrompt = base.tailscalePrompt,
+              tunnel = tunnel,
+              variant = variant,
+              isDemo = false,
+              nowMillis = session?.nowMillis ?: System.currentTimeMillis(),
             )
           }
         }
@@ -157,115 +277,348 @@ class TunnelController(
         scope,
         SharingStarted.WhileSubscribed(5_000),
         HatchUiState(
-          config = _config.value,
-          tunnel = TunnelState(localUrl = _config.value.localUrl),
+          config = TunnelConfig(),
+          tunnel = TunnelState(),
           variant = _variant.value,
-          isDemo = _config.value.demoMode,
-          tailscalePrompt = _tailscalePrompt.value,
+          isDemo = false,
         ),
       )
 
-  private data class UiBase(
-    val config: TunnelConfig,
-    val variant: Variant,
-    val tailscalePrompt: TailscaleCheck?,
-  )
-
-  val settingsOpen: StateFlow<Boolean> = _settingsOpen.asStateFlow()
-  val businessOrigin: StateFlow<String?> = _businessOrigin.asStateFlow()
-  val businessVisible: StateFlow<Boolean> = _businessVisible.asStateFlow()
-  val sessionEpoch: StateFlow<Long> = _sessionEpoch.asStateFlow()
-  val authState: StateFlow<BusinessAuthState> = _authState.asStateFlow()
-  val autoPromptPending: StateFlow<Boolean> = _autoPromptPending.asStateFlow()
-  val lockTimeoutSeconds: StateFlow<Int> = _lockTimeoutSeconds.asStateFlow()
-  val invalidateOnBiometricEnrollment: StateFlow<Boolean> =
-    _invalidateOnBiometricEnrollment.asStateFlow()
-
   init {
-    scope.launch {
-      _config
-        .flatMapLatest { engineFor(it).state }
-        .collect { state ->
-          if (_config.value.demoMode) return@collect
-          when (state.phase) {
-            Phase.CONNECTED -> {
-              val currentAuth = _authState.value
-              if (currentAuth.phase == AuthPhase.WAITING_FOR_TUNNEL) {
-                val keyInfo = deviceKeys.currentKeyInfo()
-                when {
-                  keyInfo == null ->
-                    _authState.update {
-                      it.copy(phase = AuthPhase.NEEDS_KEY_SETUP, keyInfo = null, message = null)
-                    }
-                  keyInfo.invalidated ->
-                    _authState.update {
-                      it.copy(phase = AuthPhase.KEY_INVALIDATED, keyInfo = keyInfo, message = null)
-                    }
-                  else -> {
-                    _authState.update {
-                      it.copy(phase = AuthPhase.LOCKED, keyInfo = keyInfo, message = null)
-                    }
-                    _autoPromptPending.value = true
-                  }
-                }
-              }
-            }
-            Phase.IDLE -> {
-              if (debugServerOrigin == null) {
-                authJob?.cancel()
-                _autoPromptPending.value = false
-                _businessVisible.value = false
-                _businessOrigin.value = null
-                _authState.update { it.copy(phase = AuthPhase.IDLE, message = null) }
-              }
-              TunnelService.markStopped(appContext)
-              appContext.stopService(Intent(appContext, TunnelService::class.java))
-            }
-            Phase.ERROR -> {
-              TunnelService.markStopped(appContext)
-              appContext.stopService(Intent(appContext, TunnelService::class.java))
-              if (_authState.value.phase == AuthPhase.WAITING_FOR_TUNNEL) {
-                _autoPromptPending.value = false
-                _authState.update {
-                  it.copy(
-                    phase = AuthPhase.LOCKED,
-                    message = state.error?.detail ?: "Tunnel connection failed.",
-                  )
-                }
-              }
-            }
-            else -> Unit
-          }
-        }
+    if (settings.retireLegacyTransport()) {
+      TunnelService.markStopped(appContext)
+      WebViewProfiles.clearLegacyBusinessSession()
     }
+    val initialProfiles = settings.listConnectionProfiles()
+    _profiles.value = initialProfiles
+    _activeProfileId.value = settings.activeProfileId()
+    for (profile in initialProfiles) {
+      ensureSlot(profile.id)
+    }
+    _slotsRevision.value += 1L
   }
 
-  private fun engineFor(config: TunnelConfig): TunnelEngine =
-    if (config.demoMode) demoEngine else realEngine
+  /** Observes a single profile's live UI state (used by MainActivity and ShortcutWorkspaceActivity). */
+  fun sessionFlow(profileId: String): Flow<ProfileSessionUiState?> =
+    combine(_profiles, _slotsRevision) { list, _ -> list.firstOrNull { it.id == profileId } }
+      .flatMapLatest { profile ->
+        if (profile == null) {
+          flowOf(null)
+        } else {
+          val slot = ensureSlot(profile.id)
+          combine(slot.engine.state, slot.runtime) { tunnel, rt -> tunnel to rt }
+            .flatMapLatest { (tunnel, rt) ->
+              val ticking = tunnel.isLive || tunnel.phase == Phase.RETRYING
+              val clock = if (ticking) ticker else flowOf(System.currentTimeMillis())
+              clock.map { now ->
+                val effectiveTunnel =
+                  if (tunnel.phase == Phase.IDLE) {
+                    tunnel.copy(localUrl = profile.config.localUrl)
+                  } else {
+                    tunnel
+                  }
+                ProfileSessionUiState(
+                  profile = profile,
+                  tunnel = effectiveTunnel,
+                  auth = rt.auth,
+                  businessOrigin = rt.businessOrigin,
+                  businessVisible = rt.businessVisible,
+                  sessionEpoch = rt.sessionEpoch,
+                  autoPromptPending = rt.autoPromptPending,
+                  nowMillis = now,
+                )
+              }
+            }
+        }
+      }
 
-  private fun activeEngine(): TunnelEngine = engineFor(_config.value)
+  private fun ensureSlot(profileId: String): ProfileSlot {
+    slots[profileId]?.let { return it }
+    val engine = realEngineFactory(appContext)
+    val initialRuntime =
+      SlotRuntime(
+        auth =
+          BusinessAuthState(
+            phase = AuthPhase.IDLE,
+            keyInfo = _deviceKeyInfo.value,
+            lockTimeoutMs = _lockTimeoutSeconds.value * 1_000L,
+          ),
+      )
+    val slot = ProfileSlot(profileId, engine, MutableStateFlow(initialRuntime))
+    slot.collectorJob =
+      scope.launch {
+        engine.state.collect { state ->
+          handleEngineState(profileId, slot, state)
+        }
+      }
+    slots[profileId] = slot
+    return slot
+  }
 
-  // ---------------------------------------------------------------- config ---
+  private fun handleEngineState(
+    profileId: String,
+    slot: ProfileSlot,
+    state: TunnelState,
+  ) {
+    val current = slot.runtime.value
+    when (state.phase) {
+      Phase.CONNECTED -> {
+        if (current.sawInterruption) {
+          val now = System.currentTimeMillis()
+          val notified = webViewPool?.notifyTunnelRecovered(profileId, now) == true
+          slot.runtime.update {
+            it.copy(
+              sawInterruption = false,
+              lastWebRecoveryAtMillis = if (notified) now else it.lastWebRecoveryAtMillis,
+            )
+          }
+        }
+        val currentAuth = slot.runtime.value.auth
+        if (currentAuth.phase == AuthPhase.WAITING_FOR_TUNNEL) {
+          val keyInfo = deviceKeys.currentKeyInfo()
+          _deviceKeyInfo.value = keyInfo
+          when {
+            keyInfo == null ->
+              slot.runtime.update {
+                it.copy(
+                  auth = it.auth.copy(phase = AuthPhase.NEEDS_KEY_SETUP, keyInfo = null, message = null),
+                  autoPromptPending = false,
+                )
+              }
+            keyInfo.invalidated ->
+              slot.runtime.update {
+                it.copy(
+                  auth = it.auth.copy(phase = AuthPhase.KEY_INVALIDATED, keyInfo = keyInfo, message = null),
+                  autoPromptPending = false,
+                )
+              }
+            else ->
+              slot.runtime.update {
+                it.copy(
+                  auth = it.auth.copy(phase = AuthPhase.LOCKED, keyInfo = keyInfo, message = null),
+                  // Preserve autoPromptPending decided when the tunnel started (true for focused
+                  // or shortcut starts, false for silent background cold-start peers).
+                )
+              }
+          }
+        }
+      }
 
-  fun updateConfig(config: TunnelConfig) {
-    preflightJob?.cancel()
-    pendingConnect = null
-    _tailscalePrompt.value = null
-    val previous = _config.value
-    val targetChanged = isTargetChanged(previous, config)
-    if (previous.demoMode != config.demoMode || targetChanged) {
-      authJob?.cancel()
-      _autoPromptPending.value = false
-      stopDebugServer()
-      closeBusinessSession(clearStorage = targetChanged)
-      _authState.update { it.copy(phase = AuthPhase.IDLE, message = null) }
-      demoEngine.stop()
-      if (!previous.demoMode) realEngine.stop()
-      TunnelService.markStopped(appContext)
-      appContext.stopService(Intent(appContext, TunnelService::class.java))
+      Phase.DEGRADED -> {
+        if (current.sawInterruption) {
+          val now = System.currentTimeMillis()
+          val notified = webViewPool?.notifyTunnelRecovered(profileId, now) == true
+          slot.runtime.update {
+            it.copy(
+              sawInterruption = false,
+              lastWebRecoveryAtMillis = if (notified) now else it.lastWebRecoveryAtMillis,
+            )
+          }
+        }
+      }
+
+      Phase.IDLE -> {
+        cancelAuthIfOwnedBy(profileId)
+        webViewPool?.destroy(profileId)
+        slot.runtime.update {
+          it.copy(
+            auth = it.auth.copy(phase = AuthPhase.IDLE, message = null),
+            businessOrigin = null,
+            businessVisible = false,
+            autoPromptPending = false,
+            sawInterruption = false,
+          )
+        }
+      }
+
+      Phase.ERROR -> {
+        slot.runtime.update { rt ->
+          val nextAuth =
+            if (rt.auth.phase == AuthPhase.WAITING_FOR_TUNNEL) {
+              rt.auth.copy(
+                phase = AuthPhase.LOCKED,
+                message = state.error?.let { e -> "${e.title}\n${e.detail}" } ?: "隧道连接失败。",
+              )
+            } else {
+              rt.auth
+            }
+          rt.copy(
+            auth = nextAuth,
+            autoPromptPending = false,
+            sawInterruption = true,
+          )
+        }
+      }
+
+      else -> {
+        if (!state.isLive && !current.sawInterruption && current.auth.isUnlocked) {
+          slot.runtime.update { it.copy(sawInterruption = true) }
+        }
+      }
     }
-    settings.config = config
-    _config.value = config
+    syncForegroundService(force = false)
+  }
+
+  // ------------------------------------------------------- profile management ---
+
+  fun openSwitcher() {
+    _switcherOpen.value = true
+  }
+
+  fun closeSwitcher() {
+    _switcherOpen.value = false
+  }
+
+  fun openNewProfileEditor() {
+    _switcherOpen.value = false
+    val draft = settings.createDraftProfile()
+    _settingsModal.value = SettingsModalState.EditProfile(profile = draft, isNew = true)
+  }
+
+  fun openProfileEditor(profileId: String? = _activeProfileId.value) {
+    if (profileId == null) {
+      openNewProfileEditor()
+      return
+    }
+    if (settingsLoadJob?.isActive == true) return
+    _switcherOpen.value = false
+    settingsLoadJob =
+      scope.launch {
+        val full =
+          withContext(Dispatchers.IO) {
+            runCatching { settings.fullProfile(profileId) }.getOrNull()
+          }
+        if (full != null) {
+          _settingsModal.value = SettingsModalState.EditProfile(profile = full, isNew = false)
+        } else {
+          openNewProfileEditor()
+        }
+      }
+  }
+
+  fun openGlobalSecuritySettings() {
+    _switcherOpen.value = false
+    _deviceKeyInfo.value = deviceKeys.currentKeyInfo()
+    _settingsModal.value = SettingsModalState.GlobalSecurity
+  }
+
+  fun closeSettings() {
+    _settingsModal.value = SettingsModalState.Closed
+  }
+
+  fun saveProfile(draft: TunnelProfile): SaveProfileResult {
+    val previous = _profiles.value.firstOrNull { it.id == draft.id }
+    val targetChanged = previous != null && isTargetChanged(previous.config, draft.config)
+    val effectiveDraft =
+      when {
+        previous == null -> draft.copy(userDisconnected = true)
+        targetChanged -> draft.copy(userDisconnected = true)
+        else -> draft.copy(userDisconnected = previous.userDisconnected)
+      }
+    val result = settings.saveProfile(effectiveDraft)
+    if (result !is SaveProfileResult.Saved) return result
+
+    val saved = result.profile
+
+    if (targetChanged) {
+      cancelAuthIfOwnedBy(saved.id)
+      closeBusinessSession(saved.id, clearStorage = true)
+      slots[saved.id]?.let { slot ->
+        slot.runtime.update {
+          it.copy(
+            auth = it.auth.copy(phase = AuthPhase.IDLE, message = null),
+            autoPromptPending = false,
+          )
+        }
+        slot.engine.stop()
+      }
+    }
+
+    val updatedList =
+      if (result.isNew) {
+        _profiles.value + saved
+      } else {
+        _profiles.value.map { if (it.id == saved.id) saved else it }
+      }
+    _profiles.value = updatedList
+    ensureSlot(saved.id)
+    _slotsRevision.value += 1L
+
+    if (result.isNew || _activeProfileId.value == null) {
+      _activeProfileId.value = saved.id
+      settings.setActiveProfileId(saved.id)
+    } else {
+      shortcutSync.onProfileUpdated(saved)
+    }
+    syncForegroundService(force = false)
+    return result
+  }
+
+  fun deleteProfile(profileId: String) {
+    cancelAuthIfOwnedBy(profileId)
+    val slot = slots.remove(profileId)
+    slot?.collectorJob?.cancel()
+    slot?.engine?.dispose()
+    webViewPool?.destroy(profileId)
+    WebViewProfiles.deleteProfile(WebViewProfiles.profileNameFor(profileId))
+
+    val nextActive = settings.deleteProfile(profileId)
+    shortcutSync.onProfileDeleted(profileId)
+
+    _profiles.value = _profiles.value.filterNot { it.id == profileId }
+    _activeProfileId.value = nextActive
+    _slotsRevision.value += 1L
+    if ((_settingsModal.value as? SettingsModalState.EditProfile)?.profile?.id == profileId) {
+      _settingsModal.value = SettingsModalState.Closed
+    }
+    syncForegroundService(force = false)
+  }
+
+  /**
+   * Switches the active profile in `MainActivity`. If the target profile's tunnel is already live
+   * and unlocked, displays its retained WebView immediately; if live and locked, arms biometric
+   * unlock so the user can enter with one verification.
+   */
+  fun selectProfile(profileId: String, autoOpenIfLive: Boolean = true) {
+    val profile = _profiles.value.firstOrNull { it.id == profileId } ?: return
+    _switcherOpen.value = false
+    _demoConfig.value = null
+    _activeProfileId.value = profile.id
+    settings.setActiveProfileId(profile.id)
+
+    if (!autoOpenIfLive) return
+    val slot = ensureSlot(profile.id)
+    val tunnelState = slot.engine.state.value
+    val rt = slot.runtime.value
+    when {
+      rt.auth.isUnlocked && tunnelState.isLive -> {
+        slot.runtime.update { it.copy(businessVisible = true) }
+      }
+      tunnelState.isLive -> {
+        val keyInfo = deviceKeys.currentKeyInfo()
+        _deviceKeyInfo.value = keyInfo
+        val nextPhase =
+          when {
+            keyInfo == null -> AuthPhase.NEEDS_KEY_SETUP
+            keyInfo.invalidated -> AuthPhase.KEY_INVALIDATED
+            else -> AuthPhase.LOCKED
+          }
+        slot.runtime.update {
+          it.copy(
+            auth = it.auth.copy(phase = nextPhase, keyInfo = keyInfo, message = null),
+            autoPromptPending = nextPhase == AuthPhase.LOCKED,
+          )
+        }
+      }
+      tunnelState.isBusy -> {
+        slot.runtime.update {
+          it.copy(
+            auth = it.auth.copy(phase = AuthPhase.WAITING_FOR_TUNNEL, message = null),
+            autoPromptPending = true,
+          )
+        }
+      }
+    }
   }
 
   fun updateSecuritySettings(
@@ -276,15 +629,20 @@ class TunnelController(
     settings.invalidateOnBiometricEnrollment = invalidateOnBiometricEnrollment
     _lockTimeoutSeconds.value = settings.lockTimeoutSeconds
     _invalidateOnBiometricEnrollment.value = settings.invalidateOnBiometricEnrollment
-    _authState.update { it.copy(lockTimeoutMs = settings.lockTimeoutSeconds * 1_000L) }
+    val timeoutMs = settings.lockTimeoutSeconds * 1_000L
+    for (slot in slots.values) {
+      slot.runtime.update { it.copy(auth = it.auth.copy(lockTimeoutMs = timeoutMs)) }
+    }
   }
 
   fun generateOrRegenerateDeviceKey() {
     val availability = BiometricSigner.checkStrongBiometrics(appContext)
     if (availability is BiometricAvailability.Unavailable) {
       Toast.makeText(appContext, availability.reason, Toast.LENGTH_LONG).show()
-      _authState.update {
-        it.copy(phase = AuthPhase.BIOMETRIC_UNAVAILABLE, message = availability.reason)
+      for (slot in slots.values) {
+        slot.runtime.update {
+          it.copy(auth = it.auth.copy(phase = AuthPhase.BIOMETRIC_UNAVAILABLE, message = availability.reason))
+        }
       }
       return
     }
@@ -297,27 +655,29 @@ class TunnelController(
         }
       result
         .onSuccess { info ->
-          closeBusinessSession(clearStorage = true)
-          _autoPromptPending.value = false
-          val nextPhase =
-            if (realEngine.state.value.isLive || debugServerOrigin != null) {
-              AuthPhase.LOCKED
-            } else {
-              AuthPhase.IDLE
+          _deviceKeyInfo.value = info
+          cancelAnyActiveAuth()
+          closeAllBusinessSessions(clearStorage = true)
+          for (slot in slots.values) {
+            val nextPhase = if (slot.engine.state.value.isLive) AuthPhase.LOCKED else AuthPhase.IDLE
+            slot.runtime.update {
+              it.copy(
+                auth =
+                  it.auth.copy(
+                    phase = nextPhase,
+                    keyInfo = info,
+                    message = if (nextPhase == AuthPhase.LOCKED) "密钥已生成。解锁前，请将公钥和 keyId 复制到服务器。" else null,
+                  ),
+                autoPromptPending = false,
+              )
             }
-          _authState.update {
-            it.copy(
-              phase = nextPhase,
-              keyInfo = info,
-              message = "Key generated. Copy the public key and keyId to your server before unlocking.",
-            )
           }
-          Toast.makeText(appContext, "New device signing key generated", Toast.LENGTH_SHORT).show()
+          Toast.makeText(appContext, "已生成新的共享设备签名密钥", Toast.LENGTH_SHORT).show()
         }
         .onFailure { failure ->
           Toast.makeText(
             appContext,
-            "Failed to generate signing key: ${failure.message ?: failure::class.java.simpleName}",
+            "生成签名密钥失败：${failure.message ?: failure::class.java.simpleName}",
             Toast.LENGTH_LONG,
           ).show()
         }
@@ -325,11 +685,11 @@ class TunnelController(
   }
 
   fun copyDevicePublicKey() {
-    val info = _authState.value.keyInfo ?: deviceKeys.currentKeyInfo() ?: return
+    val info = _deviceKeyInfo.value ?: deviceKeys.currentKeyInfo() ?: return
     appContext
       .getSystemService<ClipboardManager>()
-      ?.setPrimaryClip(ClipData.newPlainText("Hatch device public key", info.serverConfigSnippet))
-    Toast.makeText(appContext, "Copied keyId and PEM public key", Toast.LENGTH_SHORT).show()
+      ?.setPrimaryClip(ClipData.newPlainText("Hatch 设备公钥", info.serverConfigSnippet))
+    Toast.makeText(appContext, "已复制 keyId 和 PEM 公钥", Toast.LENGTH_SHORT).show()
   }
 
   fun setVariant(variant: Variant) {
@@ -337,224 +697,498 @@ class TunnelController(
     _variant.value = variant
   }
 
-  fun openSettingsInternal() {
-    if (_settingsOpen.value || settingsLoadJob?.isActive == true) return
-    // The connection config only carries the active credential. Load the full set (the other
-    // credential plus the harness URL) off the main thread before the form seeds its draft, so
-    // switching auth modes cannot erase a stored secret.
-    val demo = _config.value.demoMode
-    settingsLoadJob =
-      scope.launch {
-        val full =
-          withContext(Dispatchers.IO) {
-            runCatching { settings.config }.getOrElse { _config.value }
-          }
-        // Debug prototype state is not persisted; never replace a seeded demo config.
-        _config.value = if (demo) _config.value else full
-        _settingsOpen.value = true
-      }
-  }
-
-  fun closeSettings() {
-    _settingsOpen.value = false
-  }
-
-  // --------------------------------------------------------------- actions ---
+  // ---------------------------------------------------------- tunnel actions ---
 
   override fun toggleTunnel() {
-    val config = _config.value
-    val engine = engineFor(config)
-    val state = engine.state.value
+    if (_demoConfig.value != null) {
+      val state = demoEngine.state.value
+      if (state.isLive || state.isBusy) demoEngine.stop() else demoEngine.start(_demoConfig.value!!)
+      return
+    }
+    val profileId = _activeProfileId.value
+    if (profileId == null) {
+      Toast.makeText(appContext, "请先新建一个连接配置", Toast.LENGTH_SHORT).show()
+      openNewProfileEditor()
+      return
+    }
+    toggleTunnel(profileId)
+  }
+
+  fun toggleTunnel(profileId: String) {
+    val profile = _profiles.value.firstOrNull { it.id == profileId } ?: return
+    val slot = ensureSlot(profile.id)
+    val state = slot.engine.state.value
     if (state.isLive || state.isBusy) {
-      disconnect()
+      disconnect(profile.id)
       return
     }
-    if (state.phase == Phase.NEEDS_HOST_KEY) {
-      // The host-key dialog owns this state; the dial is disabled.
+    if (state.phase == Phase.NEEDS_HOST_KEY) return
+    if (profile.config.host.isBlank() || profile.config.sshUser.isBlank()) {
+      Toast.makeText(appContext, "请先填写 SSH 主机和用户名", Toast.LENGTH_SHORT).show()
+      openProfileEditor(profile.id)
       return
     }
-    if (state.phase == Phase.NEEDS_AUTH) {
-      // The root screen launches the Access WebView when it observes authUrl.
-      engine.start(config)
+    if (!hasCredentials(profile.config)) {
+      Toast.makeText(appContext, "请先填写 SSH 认证信息", Toast.LENGTH_SHORT).show()
+      openProfileEditor(profile.id)
       return
     }
-    if (!config.demoMode && (config.host.isBlank() || config.sshUser.isBlank())) {
-      Toast.makeText(appContext, "Set the SSH host and user first", Toast.LENGTH_SHORT).show()
-      openSettingsInternal()
-      return
-    }
-    if (!config.demoMode && !hasCredentials(config)) {
-      Toast.makeText(appContext, "Add your SSH credentials first", Toast.LENGTH_SHORT).show()
-      openSettingsInternal()
-      return
-    }
-    if (config.demoMode) {
-      startTunnel(config)
-      return
-    }
-    preflightThenStart(config)
+    startTunnel(profile.id, autoPrompt = true)
   }
 
-  private fun preflightThenStart(config: TunnelConfig) {
-    preflightJob?.cancel()
-    pendingConnect = null
-    _tailscalePrompt.value = null
-    if (!TailscaleHosts.isTailscaleHost(config.host)) {
-      startTunnel(config)
-      return
-    }
-    preflightJob =
-      scope.launch {
-        val check =
-          try {
-            withContext(Dispatchers.IO) { tailscale.check(config.host) }
-          } catch (cancellation: kotlinx.coroutines.CancellationException) {
-            throw cancellation
-          } catch (_: Throwable) {
-            // A preflight must never block the tunnel on an Android API failure.
-            TailscaleCheck()
-          }
-        if (check.needsAttention) {
-          pendingConnect = config
-          _tailscalePrompt.value = check
-        } else {
-          startTunnel(config)
+  fun startTunnel(profileId: String, autoPrompt: Boolean = true) {
+    val profile =
+      _profiles.value.firstOrNull { it.id == profileId }
+        ?: settings.connectionProfile(profileId)?.also { loaded ->
+          _profiles.value = _profiles.value + loaded
         }
-      }
-  }
-
-  private fun startTunnel(config: TunnelConfig) {
-    _tailscalePrompt.value = null
-    pendingConnect = null
-    stopDebugServer()
-    if (!config.demoMode) {
-      settings.userDisconnected = false
-      _autoPromptPending.value = true
-      _authState.update {
-        it.copy(
-          phase = AuthPhase.WAITING_FOR_TUNNEL,
-          keyInfo = deviceKeys.currentKeyInfo(),
-          message = null,
-        )
-      }
-      ContextCompat.startForegroundService(
-        appContext,
-        Intent(appContext, TunnelService::class.java)
-          .setAction(TunnelService.ACTION_START)
-          .putExtra(TunnelService.EXTRA_LOCAL_PORT, config.localPort)
-          .putExtra(TunnelService.EXTRA_LABEL, config.forwardLabel),
+        ?: return
+    val slot = ensureSlot(profile.id)
+    updateProfileDisconnectedFlag(profile.id, disconnected = false)
+    val keyInfo = deviceKeys.currentKeyInfo()
+    _deviceKeyInfo.value = keyInfo
+    slot.runtime.update {
+      it.copy(
+        auth = it.auth.copy(phase = AuthPhase.WAITING_FOR_TUNNEL, keyInfo = keyInfo, message = null),
+        autoPromptPending = autoPrompt,
+        sawInterruption = false,
       )
     }
-    engineFor(config).start(config)
+    slot.engine.start(profile.config)
+    syncForegroundService(force = true)
+  }
+
+  override fun retryNow() {
+    if (_demoConfig.value != null) {
+      demoEngine.start(_demoConfig.value!!)
+      return
+    }
+    val profileId = _activeProfileId.value ?: return
+    retryNow(profileId)
+  }
+
+  fun retryNow(profileId: String) {
+    val profile = _profiles.value.firstOrNull { it.id == profileId } ?: return
+    val slot = ensureSlot(profile.id)
+    updateProfileDisconnectedFlag(profile.id, disconnected = false)
+    slot.engine.start(profile.config)
+    syncForegroundService(force = true)
+  }
+
+  override fun openLocalUrl() {
+    val profileId = _activeProfileId.value ?: return
+    openLocalUrl(profileId)
+  }
+
+  fun openLocalUrl(profileId: String) {
+    val slot = slots[profileId] ?: return
+    val liveState = slot.engine.state.value
+    val origin = liveState.takeIf { it.isLive }?.localUrl
+    if (origin == null) {
+      Toast.makeText(appContext, "隧道尚未建立", Toast.LENGTH_SHORT).show()
+      return
+    }
+    if (BusinessOriginPolicy.fromBoundLocalUrl(origin) == null) {
+      Toast.makeText(appContext, "隧道绑定的本地地址无效", Toast.LENGTH_SHORT).show()
+      return
+    }
+    val rt = slot.runtime.value
+    if (rt.auth.isUnlocked) {
+      slot.runtime.update { it.copy(businessOrigin = origin, businessVisible = true) }
+    } else {
+      // Never reveal or load the business page before biometric authentication passes.
+      slot.runtime.update {
+        it.copy(
+          auth = it.auth.copy(phase = AuthPhase.LOCKED, message = null),
+          autoPromptPending = true,
+        )
+      }
+    }
+  }
+
+  fun hideBusinessView(profileId: String) {
+    slots[profileId]?.runtime?.update { it.copy(businessVisible = false) }
+  }
+
+  fun disconnect(profileId: String) {
+    cancelAuthIfOwnedBy(profileId)
+    updateProfileDisconnectedFlag(profileId, disconnected = true)
+    closeBusinessSession(profileId, clearStorage = false)
+    slots[profileId]?.let { slot ->
+      slot.runtime.update {
+        it.copy(
+          auth = it.auth.copy(phase = AuthPhase.IDLE, message = null),
+          autoPromptPending = false,
+          sawInterruption = false,
+        )
+      }
+      slot.engine.stop()
+    }
+    syncForegroundService(force = false)
+  }
+
+  fun disconnectAll() {
+    cancelAnyActiveAuth()
+    stopDebugAuthSession()
+    settings.markAllUserDisconnected()
+    _profiles.value = _profiles.value.map { it.copy(userDisconnected = true) }
+    for ((id, slot) in slots) {
+      closeBusinessSession(id, clearStorage = false)
+      slot.runtime.update {
+        it.copy(
+          auth = it.auth.copy(phase = AuthPhase.IDLE, message = null),
+          autoPromptPending = false,
+          sawInterruption = false,
+        )
+      }
+      slot.engine.stop()
+    }
+    lastPublishedServiceNotices = null
+    TunnelService.markStopped(appContext)
+    appContext.stopService(Intent(appContext, TunnelService::class.java))
+  }
+
+  fun logout(profileId: String) {
+    cancelAuthIfOwnedBy(profileId)
+    updateProfileDisconnectedFlag(profileId, disconnected = true)
+
+    val slot = slots[profileId]
+    val liveOrigin = slot?.engine?.state?.value?.takeIf { it.isLive }?.localUrl
+    val profileName = WebViewProfiles.profileNameFor(profileId)
+    val cookieHeader =
+      liveOrigin?.let { origin ->
+        runCatching { WebViewProfiles.cookieManager(profileName).getCookie(origin) }.getOrNull()
+      }
+
+    // Local cleanup always runs unconditionally for this profile only, even when offline.
+    closeBusinessSession(profileId, clearStorage = true)
+    slot?.runtime?.update {
+      it.copy(
+        auth = it.auth.copy(phase = AuthPhase.IDLE, message = null),
+        autoPromptPending = false,
+        sawInterruption = false,
+      )
+    }
+    Toast.makeText(appContext, "已退出登录并清除该页面本地会话", Toast.LENGTH_SHORT).show()
+
+    scope.launch {
+      if (liveOrigin != null) {
+        withContext(Dispatchers.IO) { authClient.logout(liveOrigin, cookieHeader) }
+      }
+      slot?.engine?.stop()
+      syncForegroundService(force = false)
+    }
+  }
+
+  fun onBusinessSessionExpired(profileId: String) {
+    cancelAuthIfOwnedBy(profileId)
+    closeBusinessSession(profileId, clearStorage = true)
+    slots[profileId]?.runtime?.update {
+      it.copy(
+        auth =
+          it.auth.copy(
+            phase = AuthPhase.LOCKED,
+            message = "业务会话已过期，请重新验证身份并登录。",
+          ),
+        autoPromptPending = false,
+      )
+    }
+  }
+
+  override fun trustHostKey() {
+    val profileId = _activeProfileId.value ?: return
+    trustHostKey(profileId)
+  }
+
+  fun trustHostKey(profileId: String) {
+    val slot = slots[profileId] ?: return
+    val challenge = slot.engine.state.value.hostKeyChallenge ?: return
+    hostKeys.pin(challenge.endpoint, challenge.fingerprint)
+    startTunnel(profileId, autoPrompt = true)
+  }
+
+  override fun cancelHostKey() {
+    val profileId = _activeProfileId.value ?: return
+    cancelHostKey(profileId)
+  }
+
+  fun cancelHostKey(profileId: String) {
+    slots[profileId]?.engine?.stop()
+    syncForegroundService(force = false)
+  }
+
+  fun hostKeyFingerprint(endpoint: HostEndpoint): String? = hostKeys.fingerprint(endpoint)
+
+  fun forgetHostKey(endpoint: HostEndpoint) {
+    hostKeys.forget(endpoint)
+    for (profile in _profiles.value) {
+      if (profile.config.hostEndpoint == endpoint) {
+        slots[profile.id]?.engine?.stop()
+      }
+    }
+    syncForegroundService(force = false)
+    Toast.makeText(
+      appContext,
+      "已移除 ${endpoint.securityLabel} 的主机密钥，下次连接时需重新确认",
+      Toast.LENGTH_SHORT,
+    ).show()
   }
 
   // ------------------------------------------------ cold start & lifecycle ---
 
-  fun onAppColdStart() {
-    if (coldStartHandled) return
-    coldStartHandled = true
-    val config = _config.value
+  /**
+   * MainActivity cold-start entry: auto-connects all profiles the user did not manually stop,
+   * while only arming biometric prompt for the active profile so background peers wait quietly.
+   */
+  fun onMainActivityColdStart() {
+    if (mainColdStartHandled) return
+    mainColdStartHandled = true
+    if (_demoConfig.value != null) return
+
     val keyInfo = deviceKeys.currentKeyInfo()
-    _authState.update {
-      it.copy(keyInfo = keyInfo, lockTimeoutMs = settings.lockTimeoutSeconds * 1_000L)
-    }
-    val shouldAutoConnect =
-      BusinessLockPolicy.shouldAutoConnectOnColdStart(
-        userDisconnected = settings.userDisconnected,
-        demoMode = config.demoMode,
-        hasEndpointConfig = config.host.isNotBlank() && config.sshUser.isNotBlank(),
-        hasSshCredentials = hasCredentials(config),
-        hasDeviceKey = keyInfo != null && !keyInfo.invalidated,
-      )
-    if (!shouldAutoConnect) return
+    _deviceKeyInfo.value = keyInfo
+    val activeId = _activeProfileId.value
 
-    val liveState = realEngine.state.value
-    if (liveState.isLive) {
-      _authState.update { it.copy(phase = AuthPhase.LOCKED, message = null) }
-      _autoPromptPending.value = true
-    } else if (!liveState.isBusy) {
-      preflightThenStart(config)
-    } else {
-      _authState.update { it.copy(phase = AuthPhase.WAITING_FOR_TUNNEL, message = null) }
-      _autoPromptPending.value = true
-    }
-  }
-
-  fun onAppBackgrounded() {
-    backgroundedAtMillis = System.currentTimeMillis()
-  }
-
-  fun onAppForegrounded() {
-    val now = System.currentTimeMillis()
-    val shouldLock =
-      BusinessLockPolicy.shouldLockOnForegroundReturn(
-        currentPhase = _authState.value.phase,
-        backgroundedAtMillis = backgroundedAtMillis,
-        nowMillis = now,
-        lockTimeoutMs = _authState.value.lockTimeoutMs,
-      )
-    backgroundedAtMillis = null
-    if (shouldLock) {
-      // Immediately cover business content before prompting for fresh biometric verification.
-      _businessVisible.value = false
-      _authState.update {
+    for (profile in _profiles.value) {
+      val slot = ensureSlot(profile.id)
+      slot.runtime.update {
         it.copy(
-          phase = AuthPhase.LOCKED,
-          message = "Locked after returning from background. Verify to refresh your session.",
+          auth = it.auth.copy(keyInfo = keyInfo, lockTimeoutMs = _lockTimeoutSeconds.value * 1_000L),
         )
       }
-      _autoPromptPending.value = true
-    }
-  }
+      val shouldAutoConnect =
+        BusinessLockPolicy.shouldAutoConnectOnColdStart(
+          userDisconnected = profile.userDisconnected,
+          demoMode = false,
+          hasEndpointConfig = profile.config.host.isNotBlank() && profile.config.sshUser.isNotBlank(),
+          hasSshCredentials = hasCredentials(profile.config),
+          hasDeviceKey = keyInfo != null && !keyInfo.invalidated,
+        )
+      if (!shouldAutoConnect) continue
 
-  fun requestUnlock(activity: FragmentActivity) {
-    val config = _config.value
-    if (debugServerOrigin != null) {
-      authenticateInForeground(activity)
-      return
-    }
-    val tunnelState = realEngine.state.value
-    if (!tunnelState.isLive) {
-      if (!tunnelState.isBusy) {
-        preflightThenStart(config)
-      } else {
-        _authState.update { it.copy(phase = AuthPhase.WAITING_FOR_TUNNEL, message = null) }
+      val isFocused = profile.id == activeId
+      val liveState = slot.engine.state.value
+      when {
+        liveState.isLive -> {
+          if (!slot.runtime.value.auth.isUnlocked) {
+            slot.runtime.update {
+              it.copy(
+                auth = it.auth.copy(phase = AuthPhase.LOCKED, message = null),
+                autoPromptPending = isFocused,
+              )
+            }
+          }
+        }
+        liveState.isBusy -> {
+          slot.runtime.update {
+            it.copy(
+              auth = it.auth.copy(phase = AuthPhase.WAITING_FOR_TUNNEL, message = null),
+              autoPromptPending = isFocused,
+            )
+          }
+        }
+        else -> startTunnel(profile.id, autoPrompt = isFocused)
       }
-      return
     }
-    authenticateInForeground(activity)
   }
 
   /**
-   * Runs the full foreground biometric login flow against either the live bound SSH tunnel or
-   * (in debug builds only) the local auth test server:
-   * `/auth/challenge` -> `BiometricPrompt(CryptoObject)` -> `/auth/verify` -> `CookieManager` -> WebView.
+   * Locked desktop shortcut entry: starts and unlocks ONLY [profileId] without triggering cold-start
+   * connections for any unrelated profiles and without altering MainActivity's `activeProfileId`.
    */
-  fun authenticateInForeground(activity: FragmentActivity) {
-    if (authJob?.isActive == true) return
-    _autoPromptPending.value = false
+  fun onShortcutEntered(profileId: String): Boolean {
+    val profile = _profiles.value.firstOrNull { it.id == profileId } ?: return false
+    val slot = ensureSlot(profile.id)
+    val keyInfo = deviceKeys.currentKeyInfo()
+    _deviceKeyInfo.value = keyInfo
+    slot.runtime.update {
+      it.copy(auth = it.auth.copy(keyInfo = keyInfo, lockTimeoutMs = _lockTimeoutSeconds.value * 1_000L))
+    }
+
+    val tunnelState = slot.engine.state.value
+    val rt = slot.runtime.value
+    when {
+      rt.auth.isUnlocked && tunnelState.isLive -> {
+        slot.runtime.update { it.copy(businessOrigin = tunnelState.localUrl, businessVisible = true) }
+      }
+      tunnelState.isLive -> {
+        val nextPhase =
+          when {
+            keyInfo == null -> AuthPhase.NEEDS_KEY_SETUP
+            keyInfo.invalidated -> AuthPhase.KEY_INVALIDATED
+            else -> AuthPhase.LOCKED
+          }
+        slot.runtime.update {
+          it.copy(
+            auth = it.auth.copy(phase = nextPhase, keyInfo = keyInfo, message = null),
+            autoPromptPending = nextPhase == AuthPhase.LOCKED,
+          )
+        }
+      }
+      tunnelState.isBusy -> {
+        slot.runtime.update {
+          it.copy(
+            auth = it.auth.copy(phase = AuthPhase.WAITING_FOR_TUNNEL, keyInfo = keyInfo, message = null),
+            autoPromptPending = true,
+          )
+        }
+      }
+      else -> {
+        if (profile.config.host.isBlank() || profile.config.sshUser.isBlank() || !hasCredentials(profile.config)) {
+          slot.runtime.update {
+            it.copy(
+              auth =
+                it.auth.copy(
+                  phase = AuthPhase.LOCKED,
+                  keyInfo = keyInfo,
+                  message = "该配置尚未完成 SSH 主机或认证信息设置，请打开 Hatch 主应用完善配置。",
+                ),
+              autoPromptPending = false,
+            )
+          }
+        } else {
+          startTunnel(profile.id, autoPrompt = true)
+        }
+      }
+    }
+    return true
+  }
+
+  /** Called by [ProcessForegroundTracker] only when the entire Hatch process enters background. */
+  fun onProcessBackgrounded() {
+    backgroundedAtMillis = System.currentTimeMillis()
+  }
+
+  /**
+   * Called by [ProcessForegroundTracker] only when the process returns from background. If the
+   * lock timeout elapsed, ALL unlocked profiles lock immediately; whichever Activity is in the
+   * foreground consumes `autoPromptPending` only for its own displayed profile.
+   */
+  fun onProcessForegrounded() {
+    val bgAt = backgroundedAtMillis
+    backgroundedAtMillis = null
+    if (bgAt == null) return
+    val now = System.currentTimeMillis()
+    val timeoutMs = _lockTimeoutSeconds.value * 1_000L
+
+    for (slot in slots.values) {
+      val currentAuth = slot.runtime.value.auth
+      val shouldLock =
+        BusinessLockPolicy.shouldLockOnForegroundReturn(
+          currentPhase = currentAuth.phase,
+          backgroundedAtMillis = bgAt,
+          nowMillis = now,
+          lockTimeoutMs = timeoutMs,
+        )
+      if (shouldLock) {
+        slot.runtime.update {
+          it.copy(
+            businessVisible = false,
+            auth =
+              it.auth.copy(
+                phase = AuthPhase.LOCKED,
+                message = "应用在后台停留时间过长，已锁定。请重新验证身份以刷新会话。",
+              ),
+            autoPromptPending = true,
+          )
+        }
+      }
+    }
+
+    _debugAuthSession.value?.let { debug ->
+      val shouldLockDebug =
+        BusinessLockPolicy.shouldLockOnForegroundReturn(
+          currentPhase = debug.auth.phase,
+          backgroundedAtMillis = bgAt,
+          nowMillis = now,
+          lockTimeoutMs = timeoutMs,
+        )
+      if (shouldLockDebug) {
+        _debugAuthSession.value =
+          debug.copy(
+            visible = false,
+            auth =
+              debug.auth.copy(
+                phase = AuthPhase.LOCKED,
+                message = "应用在后台停留时间过长，已锁定。请重新验证身份以刷新会话。",
+              ),
+            autoPromptPending = true,
+          )
+      }
+    }
+  }
+
+  // ------------------------------------------- single-queue biometric auth ---
+
+  fun requestUnlock(activity: FragmentActivity, profileId: String) {
+    val profile = _profiles.value.firstOrNull { it.id == profileId } ?: return
+    val slot = ensureSlot(profile.id)
+    val tunnelState = slot.engine.state.value
+    if (!tunnelState.isLive) {
+      if (!tunnelState.isBusy) {
+        if (profile.config.host.isBlank() || profile.config.sshUser.isBlank() || !hasCredentials(profile.config)) {
+          slot.runtime.update {
+            it.copy(
+              auth =
+                it.auth.copy(
+                  phase = AuthPhase.LOCKED,
+                  message = "该配置尚未完成 SSH 主机或认证信息设置，请打开 Hatch 主应用完善配置。",
+                ),
+              autoPromptPending = false,
+            )
+          }
+        } else {
+          startTunnel(profile.id, autoPrompt = true)
+        }
+      } else {
+        slot.runtime.update {
+          it.copy(
+            auth = it.auth.copy(phase = AuthPhase.WAITING_FOR_TUNNEL, message = null),
+            autoPromptPending = true,
+          )
+        }
+      }
+      return
+    }
+    authenticateInForeground(activity, profile.id)
+  }
+
+  /**
+   * Serialized foreground biometric login flow for [profileId]:
+   * `/auth/challenge` -> `BiometricPrompt(CryptoObject)` -> `/auth/verify` -> per-profile
+   * `CookieManager` -> WebView.
+   */
+  fun authenticateInForeground(activity: FragmentActivity, profileId: String) {
+    if (activeAuthJob?.isActive == true) {
+      if (activeAuthTargetId == profileId) return
+      // Cancel any superseded auth attempt from another profile before launching a new prompt.
+      cancelAnyActiveAuth()
+    }
+
+    val profile = _profiles.value.firstOrNull { it.id == profileId } ?: return
+    val slot = ensureSlot(profile.id)
+    slot.runtime.update { it.copy(autoPromptPending = false) }
 
     val originUrl =
-      debugServerOrigin
-        ?: realEngine.state.value.takeIf { it.isLive }?.localUrl
+      slot.engine.state.value.takeIf { it.isLive }?.localUrl
         ?: run {
-          _authState.update {
-            it.copy(phase = AuthPhase.WAITING_FOR_TUNNEL, message = "Waiting for live SSH tunnel…")
+          slot.runtime.update {
+            it.copy(auth = it.auth.copy(phase = AuthPhase.WAITING_FOR_TUNNEL, message = "正在等待 SSH 隧道建立…"))
           }
           return
         }
 
     if (BusinessOriginPolicy.fromBoundLocalUrl(originUrl) == null) {
-      _authState.update {
-        it.copy(phase = AuthPhase.LOCKED, message = "Invalid bound local tunnel address.")
+      slot.runtime.update {
+        it.copy(auth = it.auth.copy(phase = AuthPhase.LOCKED, message = "隧道绑定的本地地址无效。"))
       }
       return
     }
 
     val availability = BiometricSigner.checkStrongBiometrics(activity)
     if (availability is BiometricAvailability.Unavailable) {
-      _authState.update {
-        it.copy(phase = AuthPhase.BIOMETRIC_UNAVAILABLE, message = availability.reason)
+      slot.runtime.update {
+        it.copy(auth = it.auth.copy(phase = AuthPhase.BIOMETRIC_UNAVAILABLE, message = availability.reason))
       }
       return
     }
@@ -564,38 +1198,36 @@ class TunnelController(
       when (initResult) {
         is SignatureInitResult.Ready -> initResult
         SignatureInitResult.NoKey -> {
-          _authState.update {
-            it.copy(phase = AuthPhase.NEEDS_KEY_SETUP, keyInfo = null, message = null)
+          _deviceKeyInfo.value = null
+          slot.runtime.update {
+            it.copy(auth = it.auth.copy(phase = AuthPhase.NEEDS_KEY_SETUP, keyInfo = null, message = null))
           }
           return
         }
         SignatureInitResult.KeyInvalidated -> {
-          closeBusinessSession(clearStorage = true)
-          _authState.update {
-            it.copy(
-              phase = AuthPhase.KEY_INVALIDATED,
-              keyInfo = deviceKeys.currentKeyInfo(),
-              message = null,
-            )
-          }
+          handleSharedKeyInvalidated()
           return
         }
         is SignatureInitResult.Error -> {
-          _authState.update {
-            it.copy(phase = AuthPhase.LOCKED, message = "Unable to access signing key: ${initResult.message}")
+          slot.runtime.update {
+            it.copy(auth = it.auth.copy(phase = AuthPhase.LOCKED, message = "无法访问签名密钥：${initResult.message}"))
           }
           return
         }
       }
 
-    authJob =
+    activeAuthTargetId = profileId
+    activeAuthJob =
       scope.launch {
         try {
-          _authState.update {
+          slot.runtime.update {
             it.copy(
-              phase = AuthPhase.AUTHENTICATING,
-              keyInfo = deviceKeys.currentKeyInfo(),
-              message = "Requesting login challenge…",
+              auth =
+                it.auth.copy(
+                  phase = AuthPhase.AUTHENTICATING,
+                  keyInfo = deviceKeys.currentKeyInfo(),
+                  message = "正在请求登录质询…",
+                ),
             )
           }
           val challenge =
@@ -611,22 +1243,26 @@ class TunnelController(
               challenge = challenge.challenge,
             )
 
-          _authState.update {
+          slot.runtime.update {
             it.copy(
-              phase = AuthPhase.AWAITING_BIOMETRIC,
-              message = "Confirm with fingerprint or strong face unlock.",
+              auth =
+                it.auth.copy(
+                  phase = AuthPhase.AWAITING_BIOMETRIC,
+                  message = "请验证指纹或使用高安全级别的人脸解锁。",
+                ),
             )
           }
+          val subtitle =
+            if (profile.name.isNotBlank()) {
+              "${profile.displayName} · ${profile.config.endpointLabel}"
+            } else {
+              profile.config.endpointLabel
+            }
           val signOutcome =
             BiometricSigner.authenticateAndSign(
               activity = activity,
-              title = "Unlock Hatch",
-              subtitle =
-                if (debugServerOrigin != null) {
-                  "Debug auth test server"
-                } else {
-                  _config.value.endpointLabel
-                },
+              title = "解锁 ${profile.displayName}",
+              subtitle = subtitle,
               signature = ready.signature,
               payload = payload,
             )
@@ -635,33 +1271,26 @@ class TunnelController(
             when (signOutcome) {
               is BiometricSignResult.Signed -> signOutcome.derSignature
               BiometricSignResult.Cancelled -> {
-                _authState.update {
-                  it.copy(phase = AuthPhase.LOCKED, message = "Authentication cancelled.")
+                slot.runtime.update {
+                  it.copy(auth = it.auth.copy(phase = AuthPhase.LOCKED, message = "已取消验证。"))
                 }
                 return@launch
               }
               BiometricSignResult.KeyInvalidated -> {
                 deviceKeys.markInvalidated()
-                closeBusinessSession(clearStorage = true)
-                _authState.update {
-                  it.copy(
-                    phase = AuthPhase.KEY_INVALIDATED,
-                    keyInfo = deviceKeys.currentKeyInfo(),
-                    message = null,
-                  )
-                }
+                handleSharedKeyInvalidated()
                 return@launch
               }
               is BiometricSignResult.Error -> {
-                _authState.update {
-                  it.copy(phase = AuthPhase.LOCKED, message = signOutcome.message)
+                slot.runtime.update {
+                  it.copy(auth = it.auth.copy(phase = AuthPhase.LOCKED, message = signOutcome.message))
                 }
                 return@launch
               }
             }
 
-          _authState.update {
-            it.copy(phase = AuthPhase.AUTHENTICATING, message = "Verifying signature…")
+          slot.runtime.update {
+            it.copy(auth = it.auth.copy(phase = AuthPhase.AUTHENTICATING, message = "正在验证签名…"))
           }
           val sigB64Url = BusinessAuthProtocol.encodeBase64Url(derSig)
           val verifyResult =
@@ -671,314 +1300,410 @@ class TunnelController(
 
           when (verifyResult) {
             is AuthVerifyResult.Rejected -> {
-              _authState.update {
+              slot.runtime.update {
                 it.copy(
-                  phase = AuthPhase.LOCKED,
-                  message = "Server rejected login (${verifyResult.httpStatus}): ${verifyResult.message}",
+                  auth =
+                    it.auth.copy(
+                      phase = AuthPhase.LOCKED,
+                      message = "服务器拒绝登录（HTTP ${verifyResult.httpStatus}）：${verifyResult.message}",
+                    ),
                 )
               }
             }
             is AuthVerifyResult.Success -> {
-              WebViewProfiles.setBusinessCookies(originUrl, verifyResult.setCookieHeaders)
-              val previousOrigin = _businessOrigin.value
-              if (previousOrigin != originUrl) {
-                _businessOrigin.value = originUrl
+              // Fail-closed: if WebView Multi-Profile is unavailable, wipe all other unlocked
+              // business sessions before committing cookies on 127.0.0.1 so cookies never leak.
+              if (!WebViewIsolationPolicy.allowConcurrentUnlockedSessions(multiProfileCheck())) {
+                for ((otherId, otherSlot) in slots) {
+                  if (otherId == profileId) continue
+                  if (otherSlot.runtime.value.auth.isUnlocked || otherSlot.runtime.value.businessOrigin != null) {
+                    closeBusinessSession(otherId, clearStorage = true)
+                    otherSlot.runtime.update {
+                      it.copy(
+                        auth =
+                          it.auth.copy(
+                            phase = if (otherSlot.engine.state.value.isLive) AuthPhase.LOCKED else AuthPhase.IDLE,
+                            message = "当前设备 WebView 不支持多配置文件隔离，已自动锁定其他页面。",
+                          ),
+                        autoPromptPending = false,
+                      )
+                    }
+                  }
+                }
               }
-              _businessVisible.value = true
-              _authState.update {
-                it.copy(phase = AuthPhase.UNLOCKED, message = null)
+
+              val profileName = WebViewProfiles.profileNameFor(profileId)
+              WebViewProfiles.setBusinessCookies(profileName, originUrl, verifyResult.setCookieHeaders)
+              slot.runtime.update {
+                it.copy(
+                  businessOrigin = originUrl,
+                  businessVisible = true,
+                  auth = it.auth.copy(phase = AuthPhase.UNLOCKED, message = null),
+                )
               }
             }
           }
-        } catch (cancellation: kotlinx.coroutines.CancellationException) {
+        } catch (cancellation: CancellationException) {
+          val currentPhase = slot.runtime.value.auth.phase
+          if (currentPhase == AuthPhase.AUTHENTICATING || currentPhase == AuthPhase.AWAITING_BIOMETRIC) {
+            slot.runtime.update {
+              it.copy(auth = it.auth.copy(phase = AuthPhase.LOCKED, message = null))
+            }
+          }
           throw cancellation
         } catch (t: Throwable) {
-          _authState.update {
+          slot.runtime.update {
             it.copy(
-              phase = AuthPhase.LOCKED,
-              message = "Authentication failed: ${t.message ?: t::class.java.simpleName}",
+              auth =
+                it.auth.copy(
+                  phase = AuthPhase.LOCKED,
+                  message = "认证失败：${t.message ?: t::class.java.simpleName}",
+                ),
             )
+          }
+        } finally {
+          if (activeAuthTargetId == profileId) {
+            activeAuthTargetId = null
           }
         }
       }
   }
 
-  /** Launches the debug-only local auth test server to exercise the real biometric + ECDSA flow. */
+  // ------------------------------------------------ debug auth test session ---
+
   fun startDebugAuthTestSession(activity: FragmentActivity) {
     if (!DebugAuthTestDouble.isAvailable) return
     val keyInfo = deviceKeys.currentKeyInfo()
     if (keyInfo == null) {
-      Toast.makeText(appContext, "Generate a device signing key first", Toast.LENGTH_SHORT).show()
+      Toast.makeText(appContext, "请先生成设备签名密钥", Toast.LENGTH_SHORT).show()
       return
     }
     closeSettings()
     val origin = DebugAuthTestDouble.start { deviceKeys.currentKeyInfo() } ?: return
-    debugServerOrigin = origin
-    _authState.update { it.copy(phase = AuthPhase.LOCKED, keyInfo = keyInfo, message = null) }
-    authenticateInForeground(activity)
-  }
-
-  private fun stopDebugServer() {
-    if (debugServerOrigin != null) {
-      debugServerOrigin = null
-      DebugAuthTestDouble.stop()
-    }
-  }
-
-  override fun connectAnyway() {
-    val config = pendingConnect ?: _config.value
-    pendingConnect = null
-    _tailscalePrompt.value = null
-    startTunnel(config)
-  }
-
-  override fun dismissTailscalePrompt() {
-    pendingConnect = null
-    _tailscalePrompt.value = null
-  }
-
-  override fun openTailscale() {
-    tailscale.openTailscale()
-  }
-
-  override fun trustHostKey() {
-    val challenge = realEngine.state.value.hostKeyChallenge ?: return
-    hostKeys.pin(challenge.endpoint, challenge.fingerprint)
-    startTunnel(_config.value)
-  }
-
-  override fun cancelHostKey() {
-    realEngine.stop()
-    TunnelService.markStopped(appContext)
-    appContext.stopService(Intent(appContext, TunnelService::class.java))
-  }
-
-  fun hostKeyFingerprint(endpoint: HostEndpoint = _config.value.hostEndpoint): String? =
-    hostKeys.fingerprint(endpoint)
-
-  fun forgetHostKey(endpoint: HostEndpoint = _config.value.hostEndpoint) {
-    hostKeys.forget(endpoint)
-    if (endpoint == _config.value.hostEndpoint) {
-      realEngine.stop()
-      TunnelService.markStopped(appContext)
-      appContext.stopService(Intent(appContext, TunnelService::class.java))
-    }
-    Toast.makeText(
-      appContext,
-      "Host key forgotten for ${endpoint.securityLabel}; the next connect will ask again",
-      Toast.LENGTH_SHORT,
-    ).show()
-  }
-
-  override fun retryNow() {
-    val config = _config.value
-    if (!config.demoMode) {
-      ContextCompat.startForegroundService(
-        appContext,
-        Intent(appContext, TunnelService::class.java)
-          .setAction(TunnelService.ACTION_START)
-          .putExtra(TunnelService.EXTRA_LOCAL_PORT, config.localPort)
-          .putExtra(TunnelService.EXTRA_LABEL, config.forwardLabel),
+    _debugAuthSession.value =
+      DebugAuthSessionState(
+        originUrl = origin,
+        auth =
+          BusinessAuthState(
+            phase = AuthPhase.LOCKED,
+            keyInfo = keyInfo,
+            lockTimeoutMs = _lockTimeoutSeconds.value * 1_000L,
+          ),
+        visible = false,
+        sessionEpoch = System.nanoTime(),
+        autoPromptPending = false,
       )
-    }
-    engineFor(config).start(config)
+    authenticateDebugSession(activity)
   }
 
-  override fun openLocalUrl() {
-    val liveState = activeEngine().state.value
-    val origin = debugServerOrigin ?: liveState.takeIf { it.isLive }?.localUrl
-    if (origin == null) {
-      Toast.makeText(appContext, "Tunnel is not live yet", Toast.LENGTH_SHORT).show()
+  fun authenticateDebugSession(activity: FragmentActivity) {
+    val current = _debugAuthSession.value ?: return
+    if (activeAuthJob?.isActive == true && activeAuthTargetId == DEBUG_AUTH_PROFILE_ID) return
+    cancelAnyActiveAuth()
+    _debugAuthSession.value = current.copy(autoPromptPending = false)
+
+    val availability = BiometricSigner.checkStrongBiometrics(activity)
+    if (availability is BiometricAvailability.Unavailable) {
+      _debugAuthSession.value =
+        current.copy(auth = current.auth.copy(phase = AuthPhase.BIOMETRIC_UNAVAILABLE, message = availability.reason))
       return
     }
-    if (BusinessOriginPolicy.fromBoundLocalUrl(origin) == null) {
-      Toast.makeText(appContext, "Invalid bound local tunnel address", Toast.LENGTH_SHORT).show()
-      return
-    }
-    if (_authState.value.isUnlocked) {
-      _businessOrigin.value = origin
-      _businessVisible.value = true
-    } else {
-      // Never reveal or load the business page before biometric authentication passes.
-      _authState.update { it.copy(phase = AuthPhase.LOCKED, message = null) }
-      _autoPromptPending.value = true
-    }
-  }
-
-  fun hideBusinessView() {
-    _businessVisible.value = false
-  }
-
-  fun disconnect() {
-    preflightJob?.cancel()
-    authJob?.cancel()
-    pendingConnect = null
-    _tailscalePrompt.value = null
-    _autoPromptPending.value = false
-    settings.userDisconnected = true
-    stopDebugServer()
-    closeBusinessSession(clearStorage = false)
-    _authState.update { it.copy(phase = AuthPhase.IDLE, message = null) }
-    activeEngine().stop()
-    TunnelService.markStopped(appContext)
-    appContext.stopService(Intent(appContext, TunnelService::class.java))
-  }
-
-  fun logout() {
-    preflightJob?.cancel()
-    authJob?.cancel()
-    pendingConnect = null
-    _tailscalePrompt.value = null
-    _autoPromptPending.value = false
-    settings.userDisconnected = true
-
-    val liveOrigin =
-      debugServerOrigin ?: realEngine.state.value.takeIf { it.isLive }?.localUrl
-    val cookieHeader =
-      liveOrigin?.let { origin ->
-        runCatching {
-          WebViewProfiles.cookieManager(WebViewProfiles.BUSINESS_PROFILE).getCookie(origin)
-        }.getOrNull()
-      }
-
-    // Local cleanup always runs unconditionally, even when offline.
-    closeBusinessSession(clearStorage = true)
-    _authState.update { it.copy(phase = AuthPhase.IDLE, message = null) }
-    Toast.makeText(appContext, "Signed out and cleared local web session", Toast.LENGTH_SHORT).show()
-
-    scope.launch {
-      if (liveOrigin != null) {
-        withContext(Dispatchers.IO) {
-          authClient.logout(liveOrigin, cookieHeader)
+    val ready =
+      when (val init = deviceKeys.prepareSignature()) {
+        is SignatureInitResult.Ready -> init
+        SignatureInitResult.NoKey -> {
+          _debugAuthSession.value =
+            current.copy(auth = current.auth.copy(phase = AuthPhase.NEEDS_KEY_SETUP, keyInfo = null, message = null))
+          return
+        }
+        SignatureInitResult.KeyInvalidated -> {
+          handleSharedKeyInvalidated()
+          return
+        }
+        is SignatureInitResult.Error -> {
+          _debugAuthSession.value =
+            current.copy(auth = current.auth.copy(phase = AuthPhase.LOCKED, message = "无法访问签名密钥：${init.message}"))
+          return
         }
       }
-      stopDebugServer()
-      activeEngine().stop()
-      TunnelService.markStopped(appContext)
-      appContext.stopService(Intent(appContext, TunnelService::class.java))
-    }
+
+    activeAuthTargetId = DEBUG_AUTH_PROFILE_ID
+    activeAuthJob =
+      scope.launch {
+        try {
+          _debugAuthSession.update { it?.copy(auth = it.auth.copy(phase = AuthPhase.AUTHENTICATING, message = "正在请求登录质询…")) }
+          val challenge = withContext(Dispatchers.IO) { authClient.requestChallenge(current.originUrl, ready.keyId) }
+          val payload =
+            BusinessAuthProtocol.buildSigningPayload(
+              purpose = SigningPurpose.LOGIN,
+              keyId = ready.keyId,
+              challengeId = challenge.challengeId,
+              challenge = challenge.challenge,
+            )
+          _debugAuthSession.update { it?.copy(auth = it.auth.copy(phase = AuthPhase.AWAITING_BIOMETRIC, message = "请验证指纹或使用高安全级别的人脸解锁。")) }
+          val signOutcome =
+            BiometricSigner.authenticateAndSign(
+              activity = activity,
+              title = "解锁 Hatch",
+              subtitle = "本地认证测试服务",
+              signature = ready.signature,
+              payload = payload,
+            )
+          val derSig =
+            when (signOutcome) {
+              is BiometricSignResult.Signed -> signOutcome.derSignature
+              BiometricSignResult.Cancelled -> {
+                _debugAuthSession.update { it?.copy(auth = it.auth.copy(phase = AuthPhase.LOCKED, message = "已取消验证。")) }
+                return@launch
+              }
+              BiometricSignResult.KeyInvalidated -> {
+                deviceKeys.markInvalidated()
+                handleSharedKeyInvalidated()
+                return@launch
+              }
+              is BiometricSignResult.Error -> {
+                _debugAuthSession.update { it?.copy(auth = it.auth.copy(phase = AuthPhase.LOCKED, message = signOutcome.message)) }
+                return@launch
+              }
+            }
+          _debugAuthSession.update { it?.copy(auth = it.auth.copy(phase = AuthPhase.AUTHENTICATING, message = "正在验证签名…")) }
+          val sigB64Url = BusinessAuthProtocol.encodeBase64Url(derSig)
+          when (val verify = withContext(Dispatchers.IO) { authClient.verifySignature(current.originUrl, ready.keyId, challenge.challengeId, sigB64Url) }) {
+            is AuthVerifyResult.Rejected -> {
+              _debugAuthSession.update {
+                it?.copy(auth = it.auth.copy(phase = AuthPhase.LOCKED, message = "服务器拒绝登录（HTTP ${verify.httpStatus}）：${verify.message}"))
+              }
+            }
+            is AuthVerifyResult.Success -> {
+              val profileName = WebViewProfiles.profileNameFor(DEBUG_AUTH_PROFILE_ID)
+              WebViewProfiles.setBusinessCookies(profileName, current.originUrl, verify.setCookieHeaders)
+              _debugAuthSession.update {
+                it?.copy(visible = true, auth = it.auth.copy(phase = AuthPhase.UNLOCKED, message = null))
+              }
+            }
+          }
+        } catch (cancellation: CancellationException) {
+          throw cancellation
+        } catch (t: Throwable) {
+          _debugAuthSession.update {
+            it?.copy(auth = it.auth.copy(phase = AuthPhase.LOCKED, message = "认证失败：${t.message ?: t::class.java.simpleName}"))
+          }
+        } finally {
+          if (activeAuthTargetId == DEBUG_AUTH_PROFILE_ID) activeAuthTargetId = null
+        }
+      }
   }
 
-  fun onBusinessSessionExpired() {
-    authJob?.cancel()
-    _autoPromptPending.value = false
-    closeBusinessSession(clearStorage = true)
-    _authState.update {
-      it.copy(
-        phase = AuthPhase.LOCKED,
-        message = "Business session expired. Authenticate to sign in again.",
+  fun stopDebugAuthSession() {
+    if (_debugAuthSession.value == null) return
+    cancelAuthIfOwnedBy(DEBUG_AUTH_PROFILE_ID)
+    webViewPool?.destroy(DEBUG_AUTH_PROFILE_ID)
+    WebViewProfiles.clearBusinessSession(WebViewProfiles.profileNameFor(DEBUG_AUTH_PROFILE_ID))
+    DebugAuthTestDouble.stop()
+    _debugAuthSession.value = null
+  }
+
+  fun onDebugAuthSessionExpired() {
+    val current = _debugAuthSession.value ?: return
+    webViewPool?.destroy(DEBUG_AUTH_PROFILE_ID)
+    WebViewProfiles.clearBusinessSession(WebViewProfiles.profileNameFor(DEBUG_AUTH_PROFILE_ID))
+    _debugAuthSession.value =
+      current.copy(
+        visible = false,
+        sessionEpoch = current.sessionEpoch + 1L,
+        auth = current.auth.copy(phase = AuthPhase.LOCKED, message = "业务会话已过期，请重新验证身份并登录。"),
+        autoPromptPending = false,
       )
-    }
   }
 
-  fun onWebRecoveryNotified(notifiedAtMillis: Long) {
-    lastWebRecoveryAtMillis = notifiedAtMillis
-  }
+  // ------------------------------------------------ service & diagnostics ---
 
-  fun cancelCloudflareAuth() {
-    if (realEngine.state.value.phase == Phase.NEEDS_AUTH) {
-      realEngine.stop()
-      TunnelService.markStopped(appContext)
-      appContext.stopService(Intent(appContext, TunnelService::class.java))
-    }
-  }
-
-  private fun closeBusinessSession(clearStorage: Boolean) {
-    _businessVisible.value = false
-    _businessOrigin.value = null
-    _sessionEpoch.value += 1L
-    if (clearStorage) {
-      WebViewProfiles.clearBusinessSession()
-    }
-  }
-
-  override fun openSettings() = openSettingsInternal()
-
-  override fun reauthenticate() {
-    val engine = activeEngine()
-    engine.stop()
-    scope.launch {
-      delay(120)
-      engine.start(_config.value)
+  override fun openSettings() {
+    val activeId = _activeProfileId.value
+    if (activeId != null) {
+      openProfileEditor(activeId)
+    } else {
+      openNewProfileEditor()
     }
   }
 
   override fun copyDiagnostics() {
-    val state = ui.value
     val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+    val active = activeSession.value
     val text = buildString {
       appendLine("Hatch ${BuildConfig.VERSION_NAME}")
       appendLine("time: ${formatter.format(Date())}")
-      appendLine("phase: ${state.tunnel.phase}")
-      appendLine("attempt: ${state.tunnel.attempt}/${state.tunnel.maxAttempts}")
-      appendLine("quality: ${state.tunnel.quality} · rtt=${state.tunnel.metrics.rttMs}ms · jitter=${state.tunnel.metrics.jitterMs}ms")
-      state.tunnel.metrics.lastSwitchTriggerMs?.let { triggerMs ->
-        val ready = state.tunnel.metrics.lastSwitchReadyMs?.let { "${it}ms" } ?: "pending"
-        val webSynced = lastWebRecoveryAtMillis?.let { "yes" } ?: "n/a"
-        appendLine("last switch: trigger=${triggerMs}ms · ssh_ready=$ready · web_notified=$webSynced")
+      appendLine("profiles: ${_profiles.value.size} · active=${active?.profile?.displayName ?: "none"}")
+      if (active != null) {
+        appendLine("phase: ${active.tunnel.phase}")
+        appendLine("attempt: ${active.tunnel.attempt}/${active.tunnel.maxAttempts}")
+        appendLine("quality: ${active.tunnel.quality} · rtt=${active.tunnel.metrics.rttMs}ms · jitter=${active.tunnel.metrics.jitterMs}ms")
+        active.tunnel.metrics.lastSwitchTriggerMs?.let { triggerMs ->
+          val ready = active.tunnel.metrics.lastSwitchReadyMs?.let { "${it}ms" } ?: "pending"
+          val webSynced = slots[active.profile.id]?.runtime?.value?.lastWebRecoveryAtMillis?.let { "yes" } ?: "n/a"
+          appendLine("last switch: trigger=${triggerMs}ms · ssh_ready=$ready · web_notified=$webSynced")
+        }
+        appendLine("endpoint: ${active.profile.config.hostEndpoint.securityLabel} as ${active.profile.config.sshUser}")
+        appendLine("forward: ${active.profile.config.forwardLabel}")
+        appendLine("network: ${active.tunnel.networkType}")
+        appendLine("host key: ${hostKeys.fingerprint(active.profile.config.hostEndpoint) ?: "not pinned"}")
+        appendLine("error: ${active.tunnel.error?.title ?: "none"}")
+        appendLine("--- log ---")
+        active.tunnel.logs.takeLast(60).forEach { line ->
+          appendLine("${formatter.format(Date(line.atMillis))} ${line.level} ${line.message}")
+        }
       }
-      appendLine("endpoint: ${state.config.hostEndpoint.securityLabel} as ${state.config.sshUser}")
-      appendLine("forward: ${state.config.forwardLabel}")
-      appendLine("network: ${state.tunnel.networkType}")
-      appendLine("host key: ${hostKeys.fingerprint(state.config.hostEndpoint) ?: "not pinned"}")
-      appendLine("error: ${state.tunnel.error?.title ?: "none"}")
-      appendLine("--- log ---")
-      state.tunnel.logs.takeLast(60).forEach { line ->
-        appendLine("${formatter.format(Date(line.atMillis))} ${line.level} ${line.message}")
+      val others =
+        _profiles.value
+          .filter { it.id != active?.profile?.id }
+          .mapNotNull { profile ->
+            val st = slots[profile.id]?.engine?.state?.value ?: return@mapNotNull null
+            if (!st.isLive && !st.isBusy && st.phase != Phase.ERROR) return@mapNotNull null
+            "${profile.displayName}: ${st.phase} (${profile.config.forwardLabel})"
+          }
+      if (others.isNotEmpty()) {
+        appendLine("--- other active profiles ---")
+        others.forEach(::appendLine)
       }
     }
     val redacted = DiagnosticsRedactor.redact(text)
-    appContext.getSystemService<ClipboardManager>()?.setPrimaryClip(ClipData.newPlainText("Hatch diagnostics", redacted))
-    Toast.makeText(appContext, "Diagnostics copied (secrets redacted)", Toast.LENGTH_SHORT).show()
+    appContext.getSystemService<ClipboardManager>()?.setPrimaryClip(ClipData.newPlainText("Hatch 诊断信息", redacted))
+    Toast.makeText(appContext, "已复制诊断信息，敏感信息已隐藏", Toast.LENGTH_SHORT).show()
   }
 
-  // ------------------------------------------------------------- auth glue ---
+  /** Re-posts the foreground notification once POST_NOTIFICATIONS is granted. */
+  fun refreshForegroundNotification() {
+    syncForegroundService(force = true)
+  }
 
-  fun onAccessToken(jwt: String) {
-    activeEngine().submitAccessToken(jwt)
+  fun stopAllTunnelsFromService() {
+    disconnectAll()
   }
 
   /**
-   * Re-posts the foreground notification. Used after POST_NOTIFICATIONS is granted: the service
-   * may already be alive, but its first startForeground happened while the permission was denied.
+   * Called by [TunnelService] when Android recreates the sticky service after killing the process.
+   * Restores all profiles that were not explicitly disconnected by the user.
    */
-  fun refreshForegroundNotification() {
-    val config = _config.value
-    if (config.demoMode) return
-    val state = realEngine.state.value
-    if (!(state.isLive || state.isBusy)) return
+  fun ensureDesiredTunnelsRunning() {
+    if (_demoConfig.value != null) return
+    val persisted = settings.listConnectionProfiles()
+    if (_profiles.value.isEmpty() && persisted.isNotEmpty()) {
+      _profiles.value = persisted
+    }
+    for (profile in _profiles.value) {
+      if (profile.userDisconnected || !hasCredentials(profile.config) || profile.config.host.isBlank()) continue
+      val slot = ensureSlot(profile.id)
+      val state = slot.engine.state.value
+      if (state.isLive || state.isBusy) continue
+      slot.engine.start(profile.config)
+    }
+    syncForegroundService(force = true)
+  }
+
+  private fun syncForegroundService(force: Boolean) {
+    if (_demoConfig.value != null) return
+    val activeNotices =
+      _profiles.value.mapNotNull { profile ->
+        val state = slots[profile.id]?.engine?.state?.value ?: return@mapNotNull null
+        if (!state.isLive && !state.isBusy) return@mapNotNull null
+        ActiveTunnelNotice(
+          profileId = profile.id,
+          displayName = profile.displayName,
+          localPort = profile.config.localPort,
+          forwardLabel = profile.config.forwardLabel,
+        )
+      }
+
+    if (activeNotices.isEmpty()) {
+      if (lastPublishedServiceNotices != null || force) {
+        lastPublishedServiceNotices = null
+        TunnelService.markStopped(appContext)
+        appContext.stopService(Intent(appContext, TunnelService::class.java))
+      }
+      return
+    }
+
+    if (!force && activeNotices == lastPublishedServiceNotices) return
+    lastPublishedServiceNotices = activeNotices
     ContextCompat.startForegroundService(
       appContext,
-      Intent(appContext, TunnelService::class.java)
-        .setAction(TunnelService.ACTION_START)
-        .putExtra(TunnelService.EXTRA_LOCAL_PORT, config.localPort)
-        .putExtra(TunnelService.EXTRA_LABEL, config.forwardLabel),
+      TunnelService.buildStartIntent(appContext, activeNotices),
     )
   }
 
-  fun stopTunnelFromService() {
-    authJob?.cancel()
-    _autoPromptPending.value = false
-    settings.userDisconnected = true
-    stopDebugServer()
-    closeBusinessSession(clearStorage = false)
-    _authState.update { it.copy(phase = AuthPhase.IDLE, message = null) }
-    activeEngine().stop()
-    TunnelService.markStopped(appContext)
-    appContext.stopService(Intent(appContext, TunnelService::class.java))
+  // -------------------------------------------------------- internal helpers ---
+
+  private fun closeBusinessSession(profileId: String, clearStorage: Boolean) {
+    webViewPool?.destroy(profileId)
+    slots[profileId]?.runtime?.update {
+      it.copy(
+        businessVisible = false,
+        businessOrigin = null,
+        sessionEpoch = it.sessionEpoch + 1L,
+      )
+    }
+    if (clearStorage) {
+      WebViewProfiles.clearBusinessSession(WebViewProfiles.profileNameFor(profileId))
+    }
   }
 
-  /**
-   * Called by [TunnelService] when Android recreates the sticky service after killing the
-   * process. Reconnects with the stored key and cached Access token when possible.
-   */
-  fun ensureTunnelRunning() {
-    val config = _config.value
-    if (config.demoMode || !hasCredentials(config)) return
-    val engine = realEngine
-    val state = engine.state.value
-    if (state.isLive || state.isBusy) return
-    engine.start(config)
+  private fun closeAllBusinessSessions(clearStorage: Boolean) {
+    webViewPool?.destroyAll()
+    for (profileId in slots.keys) {
+      slots[profileId]?.runtime?.update {
+        it.copy(
+          businessVisible = false,
+          businessOrigin = null,
+          sessionEpoch = it.sessionEpoch + 1L,
+        )
+      }
+      if (clearStorage) {
+        WebViewProfiles.clearBusinessSession(WebViewProfiles.profileNameFor(profileId))
+      }
+    }
+    stopDebugAuthSession()
+  }
+
+  private fun handleSharedKeyInvalidated() {
+    val keyInfo = deviceKeys.currentKeyInfo()
+    _deviceKeyInfo.value = keyInfo
+    cancelAnyActiveAuth()
+    closeAllBusinessSessions(clearStorage = true)
+    for (slot in slots.values) {
+      val nextPhase =
+        if (slot.engine.state.value.isLive || slot.runtime.value.auth.phase != AuthPhase.IDLE) {
+          AuthPhase.KEY_INVALIDATED
+        } else {
+          AuthPhase.IDLE
+        }
+      slot.runtime.update {
+        it.copy(
+          auth = it.auth.copy(phase = nextPhase, keyInfo = keyInfo, message = null),
+          autoPromptPending = false,
+        )
+      }
+    }
+  }
+
+  private fun cancelAuthIfOwnedBy(profileId: String) {
+    if (activeAuthTargetId == profileId) {
+      activeAuthJob?.cancel()
+      activeAuthJob = null
+      activeAuthTargetId = null
+    }
+  }
+
+  private fun cancelAnyActiveAuth() {
+    activeAuthJob?.cancel()
+    activeAuthJob = null
+    activeAuthTargetId = null
+  }
+
+  private fun updateProfileDisconnectedFlag(profileId: String, disconnected: Boolean) {
+    settings.setUserDisconnected(profileId, disconnected)
+    _profiles.update { list ->
+      list.map { if (it.id == profileId) it.copy(userDisconnected = disconnected) else it }
+    }
   }
 
   private fun hasCredentials(config: TunnelConfig): Boolean =
@@ -993,8 +1718,9 @@ class TunnelController(
     overrides.variant?.let(::setVariant)
     if (overrides.phase != null) {
       seedDemo(overrides.phase, overrides)
-    } else if (overrides.forceDemo && !_config.value.demoMode) {
-      updateConfig(_config.value.copy(demoMode = true))
+    } else if (overrides.forceDemo && _demoConfig.value == null) {
+      val base = activeSession.value?.profile?.config ?: TunnelConfig()
+      _demoConfig.value = base.copy(demoMode = true)
     }
   }
 
@@ -1004,19 +1730,22 @@ class TunnelController(
   }
 
   fun seedDemo(phase: Phase, overrides: PrototypeOverrides = PrototypeOverrides()) {
-    val config = _config.value.copy(demoMode = true)
-    _config.value = config
+    val base = activeSession.value?.profile?.config ?: TunnelConfig()
+    val config = base.copy(demoMode = true)
+    _demoConfig.value = config
     demoEngine.seed(PrototypeSeed.state(phase, overrides, config), config)
   }
 
-  fun currentConfig(): TunnelConfig = _config.value
+  fun currentConfig(): TunnelConfig =
+    _demoConfig.value ?: activeSession.value?.profile?.config ?: TunnelConfig()
 
   companion object {
+    const val DEBUG_AUTH_PROFILE_ID = "__debug_auth__"
+
     internal fun isTargetChanged(previous: TunnelConfig, updated: TunnelConfig): Boolean =
       previous.hostEndpoint != updated.hostEndpoint ||
         previous.localPort != updated.localPort ||
         HostEndpoint.normalizeHost(previous.remoteHost) != HostEndpoint.normalizeHost(updated.remoteHost) ||
-        previous.remotePort != updated.remotePort ||
-        previous.useCloudflareAccess != updated.useCloudflareAccess
+        previous.remotePort != updated.remotePort
   }
 }

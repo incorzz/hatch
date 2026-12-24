@@ -1,21 +1,11 @@
 package pw.barateza.hatch.ui.web
 
-import android.annotation.SuppressLint
-import android.graphics.Color as AndroidColor
-import android.net.http.SslError
+import android.app.Activity
 import android.view.ViewGroup
-import android.webkit.RenderProcessGoneDetail
-import android.webkit.SslErrorHandler
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -32,8 +23,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -54,177 +47,90 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import java.io.ByteArrayInputStream
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import pw.barateza.hatch.model.Phase
 import pw.barateza.hatch.model.TunnelState
+import pw.barateza.hatch.ui.common.Fmt
 import pw.barateza.hatch.ui.identity.SignalKit
 
 /**
- * Fullscreen in-app business WebView pinned strictly to the active tunnel's bound loopback origin.
+ * Fullscreen in-app business WebView backed by [BusinessWebViewPool] and pinned strictly to the
+ * active tunnel's bound loopback origin and per-profile WebView Multi-Profile.
  *
- * - Runs in [WebViewProfiles.BUSINESS_PROFILE], isolated from Cloudflare Access sign-in storage.
- * - Blocks off-origin top-level navigation and third-party subresources, disables file/content
- *   access, third-party cookies, multiple windows, and never adds a JavaScript native bridge.
- * - Retains the WebView instance across network switches and tunnel reconnects so unsubmitted form
- *   inputs stay intact; dispatches a one-way `hatch-reconnected` DOM event once the tunnel returns
- *   and never auto-reloads or replays write requests.
- * - Intercepts same-origin redirects to `/auth/login` or `/auth/logged-out` so the native shell
- *   can transition back to the lock/sign-in flow.
+ * - Switching between profiles detaches the WebView without destroying it, preserving DOM state,
+ *   unsubmitted inputs, and WebSockets across tabs and across `MainActivity` / shortcut handoffs.
+ * - When [lockedToSingleProfile] is true (entered via a pinned desktop shortcut), the workspace
+ *   switcher, tunnel-status screen, and Settings entries are omitted so the user cannot navigate
+ *   away to any other profile or page.
  */
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun BusinessWebViewScreen(
+  profileId: String,
+  profileTitle: String,
   policy: BusinessOriginPolicy,
   sessionEpoch: Long,
   tunnelState: TunnelState,
-  onBackToStatus: () -> Unit,
-  onOpenSettings: () -> Unit,
+  webViewPool: BusinessWebViewPool,
+  onBackAtRoot: () -> Unit,
   onRetryTunnel: () -> Unit,
   onDisconnect: () -> Unit,
   onLogout: () -> Unit,
   onSessionExpired: () -> Unit,
-  onWebRecoveryNotified: (Long) -> Unit,
   modifier: Modifier = Modifier,
+  lockedToSingleProfile: Boolean = false,
+  activeCount: Int = 1,
+  onOpenSwitcher: (() -> Unit)? = null,
+  onOpenSettings: (() -> Unit)? = null,
 ) {
   val context = LocalContext.current
+  val activity = context as Activity
+  val hostToken = remember { System.identityHashCode(Any()) }
   val latestOnSessionExpired by rememberUpdatedState(onSessionExpired)
-  val latestOnWebRecovery by rememberUpdatedState(onWebRecoveryNotified)
 
-  var progress by remember(policy.originUrl, sessionEpoch) { mutableIntStateOf(0) }
   var menuOpen by remember { mutableStateOf(false) }
-  var rendererCrashed by remember(policy.originUrl, sessionEpoch) { mutableStateOf(false) }
-  var renderGeneration by remember(policy.originUrl, sessionEpoch) { mutableIntStateOf(0) }
-  var sawInterruption by remember(policy.originUrl, sessionEpoch) { mutableStateOf(false) }
-  var restoredBanner by remember(policy.originUrl, sessionEpoch) { mutableStateOf(false) }
+  var recreateGeneration by remember(profileId, policy.originUrl, sessionEpoch) { mutableIntStateOf(0) }
+  var reclaimGeneration by remember(profileId, policy.originUrl, sessionEpoch) { mutableIntStateOf(0) }
+  var sawInterruption by remember(profileId, policy.originUrl, sessionEpoch) { mutableStateOf(false) }
+  var restoredBanner by remember(profileId, policy.originUrl, sessionEpoch) { mutableStateOf(false) }
 
-  val webView =
-    remember(policy.originUrl, sessionEpoch, renderGeneration) {
-      WebView(context).apply {
-        WebViewProfiles.attach(this, WebViewProfiles.BUSINESS_PROFILE)
-        val businessCookies = WebViewProfiles.cookieManager(WebViewProfiles.BUSINESS_PROFILE)
-        layoutParams =
-          ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-          )
-        setBackgroundColor(AndroidColor.WHITE)
-        settings.apply {
-          javaScriptEnabled = true
-          domStorageEnabled = true
-          allowFileAccess = false
-          allowContentAccess = false
-          @Suppress("DEPRECATION")
-          allowFileAccessFromFileURLs = false
-          @Suppress("DEPRECATION")
-          allowUniversalAccessFromFileURLs = false
-          javaScriptCanOpenWindowsAutomatically = false
-          setSupportMultipleWindows(false)
-          mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-          safeBrowsingEnabled = true
-          userAgentString = "$userAgentString Hatch/0.4"
-        }
-        businessCookies.setAcceptCookie(true)
-        businessCookies.setAcceptThirdPartyCookies(this, false)
-
-        webChromeClient =
-          object : WebChromeClient() {
-            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-              progress = newProgress
-            }
-          }
-
-        webViewClient =
-          object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(
-              view: WebView,
-              request: WebResourceRequest,
-            ): Boolean {
-              return when (policy.classifyNavigation(request.url)) {
-                NavigationDecision.ALLOW -> false
-                NavigationDecision.AUTH_REQUIRED -> {
-                  view.post { latestOnSessionExpired() }
-                  true
-                }
-                NavigationDecision.BLOCK -> {
-                  view.post {
-                    Toast.makeText(
-                      context,
-                      "Blocked navigation outside ${policy.host}:${policy.port}",
-                      Toast.LENGTH_SHORT,
-                    ).show()
-                  }
-                  true
-                }
-              }
-            }
-
-            override fun shouldInterceptRequest(
-              view: WebView?,
-              request: WebResourceRequest?,
-            ): WebResourceResponse? {
-              val uri = request?.url ?: return null
-              if (policy.isAllowedSubresource(uri)) return null
-              return WebResourceResponse(
-                "text/plain",
-                "utf-8",
-                403,
-                "Blocked by Hatch origin policy",
-                emptyMap(),
-                ByteArrayInputStream(ByteArray(0)),
-              )
-            }
-
-            override fun onReceivedSslError(
-              view: WebView?,
-              handler: SslErrorHandler?,
-              error: SslError?,
-            ) {
-              handler?.cancel()
-            }
-
-            override fun onRenderProcessGone(
-              view: WebView?,
-              detail: RenderProcessGoneDetail?,
-            ): Boolean {
-              rendererCrashed = true
-              return true
-            }
-          }
-
-        loadUrl(policy.homeUrl)
-      }
+  val managed =
+    remember(profileId, policy.originUrl, sessionEpoch, recreateGeneration, reclaimGeneration) {
+      webViewPool.acquireOrCreate(
+        activity = activity,
+        hostToken = hostToken,
+        profileId = profileId,
+        policy = policy,
+        sessionEpoch = sessionEpoch,
+        onSessionExpired = { latestOnSessionExpired() },
+        forceRecreate = recreateGeneration > 0,
+      )
     }
 
-  DisposableEffect(webView) {
+  val progress by managed.progress.collectAsStateWithLifecycle()
+  val rendererCrashed by managed.rendererCrashed.collectAsStateWithLifecycle()
+  val hostOwners by webViewPool.hostOwners.collectAsStateWithLifecycle()
+  val ownsWebView = hostOwners[profileId] == hostToken
+
+  DisposableEffect(profileId, hostToken, webViewPool) {
     onDispose {
-      runCatching {
-        webView.stopLoading()
-        webView.destroy()
-      }
+      webViewPool.detachFromHost(hostToken, profileId)
     }
   }
 
-  // Notify the preserved page once the tunnel recovers after a network switch or brief drop.
-  LaunchedEffect(tunnelState.phase, webView) {
+  // Show a brief native restored banner when this profile's tunnel recovers from an interruption.
+  LaunchedEffect(tunnelState.phase, profileId) {
     if (!tunnelState.isLive && tunnelState.phase != Phase.IDLE) {
       sawInterruption = true
       restoredBanner = false
     } else if (tunnelState.isLive && sawInterruption) {
       sawInterruption = false
-      val ts = System.currentTimeMillis()
-      runCatching {
-        webView.evaluateJavascript(
-          "window.dispatchEvent(new CustomEvent('hatch-reconnected', { detail: { ts: $ts } }))",
-          null,
-        )
-      }
-      latestOnWebRecovery(ts)
       restoredBanner = true
       delay(2_500L)
       restoredBanner = false
@@ -232,10 +138,10 @@ fun BusinessWebViewScreen(
   }
 
   BackHandler {
-    if (!rendererCrashed && webView.canGoBack()) {
-      webView.goBack()
+    if (ownsWebView && !rendererCrashed && managed.webView.canGoBack()) {
+      managed.webView.goBack()
     } else {
-      onBackToStatus()
+      onBackAtRoot()
     }
   }
 
@@ -248,8 +154,6 @@ fun BusinessWebViewScreen(
         .navigationBarsPadding()
         .imePadding(),
   ) {
-    // Compact top control bar: avoids conflict with Android 16 edge back gestures while keeping
-    // Back, Settings, Disconnect, and Log out one tap away.
     Row(
       modifier =
         Modifier
@@ -260,16 +164,16 @@ fun BusinessWebViewScreen(
     ) {
       IconButton(
         onClick = {
-          if (!rendererCrashed && webView.canGoBack()) {
-            webView.goBack()
+          if (ownsWebView && !rendererCrashed && managed.webView.canGoBack()) {
+            managed.webView.goBack()
           } else {
-            onBackToStatus()
+            onBackAtRoot()
           }
         },
       ) {
         Icon(
           Icons.AutoMirrored.Rounded.ArrowBack,
-          contentDescription = "Back",
+          contentDescription = if (lockedToSingleProfile) "返回或退回桌面" else "返回",
           tint = SignalKit.paper,
         )
       }
@@ -280,44 +184,97 @@ fun BusinessWebViewScreen(
           tunnelState.phase == Phase.ERROR -> SignalKit.fault
           else -> SignalKit.amber
         }
-      Box(
-        Modifier
-          .size(8.dp)
-          .clip(CircleShape)
-          .background(statusColor),
-      )
-      Spacer(Modifier.width(8.dp))
-      Column(Modifier.weight(1f)) {
-        Text(
-          text = "${policy.host}:${policy.port}",
-          color = SignalKit.paper,
-          fontFamily = SignalKit.sans,
-          fontWeight = FontWeight.Medium,
-          fontSize = 13.sp,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
+
+      val canSwitch = !lockedToSingleProfile && onOpenSwitcher != null
+      Row(
+        modifier =
+          Modifier
+            .weight(1f)
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .then(
+              if (canSwitch) {
+                Modifier.clickable(
+                  role = Role.Button,
+                  onClickLabel = "切换工作区页面",
+                  onClick = onOpenSwitcher,
+                )
+              } else {
+                Modifier
+              },
+            )
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Box(
+          Modifier
+            .size(8.dp)
+            .clip(CircleShape)
+            .background(statusColor),
         )
-        Text(
-          text =
-            when {
-              tunnelState.isLive -> "Tunnel live · ${tunnelState.networkType}"
-              tunnelState.phase == Phase.WAITING_FOR_NETWORK -> "Offline · waiting for network"
-              tunnelState.phase == Phase.ERROR -> tunnelState.error?.title ?: "Connection failed"
-              else -> "Reconnecting · ${tunnelState.networkType}"
-            },
-          color = SignalKit.muted,
-          fontFamily = SignalKit.sans,
-          fontSize = 10.sp,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+              text = profileTitle,
+              color = SignalKit.paper,
+              fontFamily = SignalKit.sans,
+              fontWeight = FontWeight.Medium,
+              fontSize = 13.5.sp,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f, fill = false),
+            )
+            if (canSwitch) {
+              Spacer(Modifier.width(2.dp))
+              Icon(
+                Icons.Rounded.KeyboardArrowDown,
+                contentDescription = null,
+                tint = SignalKit.muted,
+                modifier = Modifier.size(16.dp),
+              )
+              if (activeCount > 1) {
+                Spacer(Modifier.width(4.dp))
+                Box(
+                  modifier =
+                    Modifier
+                      .clip(RoundedCornerShape(6.dp))
+                      .background(SignalKit.surface)
+                      .border(1.dp, SignalKit.hairline, RoundedCornerShape(6.dp))
+                      .padding(horizontal = 5.dp, vertical = 1.dp),
+                ) {
+                  Text(
+                    text = activeCount.toString(),
+                    style = SignalKit.figures,
+                    color = SignalKit.accent,
+                    fontSize = 10.sp,
+                  )
+                }
+              }
+            }
+          }
+          Text(
+            text =
+              when {
+                tunnelState.isLive -> "${policy.host}:${policy.port} · ${Fmt.networkLabel(tunnelState.networkType)}"
+                tunnelState.phase == Phase.WAITING_FOR_NETWORK -> "已离线 · 等待网络恢复"
+                tunnelState.phase == Phase.ERROR -> tunnelState.error?.title ?: "连接失败"
+                else -> "正在重连 · ${Fmt.networkLabel(tunnelState.networkType)}"
+              },
+            color = SignalKit.muted,
+            fontFamily = SignalKit.sans,
+            fontSize = 10.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
       }
 
       Box {
         IconButton(onClick = { menuOpen = true }) {
           Icon(
             Icons.Rounded.MoreVert,
-            contentDescription = "Workspace menu",
+            contentDescription = "工作区菜单",
             tint = SignalKit.paper,
           )
         }
@@ -327,40 +284,43 @@ fun BusinessWebViewScreen(
           containerColor = SignalKit.surface,
         ) {
           DropdownMenuItem(
-            text = { Text("Reload page", color = SignalKit.paper, fontFamily = SignalKit.sans) },
+            text = { Text("重新加载", color = SignalKit.paper, fontFamily = SignalKit.sans) },
             onClick = {
               menuOpen = false
-              if (rendererCrashed) {
-                rendererCrashed = false
-                renderGeneration += 1
+              if (rendererCrashed || !ownsWebView) {
+                recreateGeneration += 1
               } else {
-                webView.reload()
+                managed.webView.reload()
               }
             },
           )
+          if (!lockedToSingleProfile) {
+            DropdownMenuItem(
+              text = { Text("隧道状态", color = SignalKit.paper, fontFamily = SignalKit.sans) },
+              onClick = {
+                menuOpen = false
+                onBackAtRoot()
+              },
+            )
+            if (onOpenSettings != null) {
+              DropdownMenuItem(
+                text = { Text("配置设置", color = SignalKit.paper, fontFamily = SignalKit.sans) },
+                onClick = {
+                  menuOpen = false
+                  onOpenSettings()
+                },
+              )
+            }
+          }
           DropdownMenuItem(
-            text = { Text("Tunnel status", color = SignalKit.paper, fontFamily = SignalKit.sans) },
-            onClick = {
-              menuOpen = false
-              onBackToStatus()
-            },
-          )
-          DropdownMenuItem(
-            text = { Text("Settings", color = SignalKit.paper, fontFamily = SignalKit.sans) },
-            onClick = {
-              menuOpen = false
-              onOpenSettings()
-            },
-          )
-          DropdownMenuItem(
-            text = { Text("Disconnect", color = SignalKit.amber, fontFamily = SignalKit.sans) },
+            text = { Text("断开连接", color = SignalKit.amber, fontFamily = SignalKit.sans) },
             onClick = {
               menuOpen = false
               onDisconnect()
             },
           )
           DropdownMenuItem(
-            text = { Text("Log out", color = SignalKit.fault, fontFamily = SignalKit.sans) },
+            text = { Text("退出登录", color = SignalKit.fault, fontFamily = SignalKit.sans) },
             onClick = {
               menuOpen = false
               onLogout()
@@ -370,7 +330,6 @@ fun BusinessWebViewScreen(
       }
     }
 
-    // Native reconnecting / offline / restored status strip (page stays mounted underneath).
     AnimatedVisibility(visible = !tunnelState.isLive || restoredBanner) {
       val isError = tunnelState.phase == Phase.ERROR
       val bg =
@@ -397,11 +356,11 @@ fun BusinessWebViewScreen(
         Text(
           text =
             when {
-              restoredBanner && tunnelState.isLive -> "Tunnel restored — syncing live data"
+              restoredBanner && tunnelState.isLive -> "隧道已恢复，正在同步实时数据"
               tunnelState.phase == Phase.WAITING_FOR_NETWORK ->
-                "Offline — waiting for network. Unsaved input is kept."
-              isError -> tunnelState.error?.title ?: "Tunnel disconnected"
-              else -> "Reconnecting tunnel… Submissions paused until restored."
+                "已离线，正在等待网络恢复。未提交的内容已保留。"
+              isError -> tunnelState.error?.title ?: "隧道已断开"
+              else -> "正在重连隧道，恢复连接前暂停提交。"
             },
           color = fg,
           fontFamily = SignalKit.sans,
@@ -411,7 +370,7 @@ fun BusinessWebViewScreen(
         if (isError) {
           Spacer(Modifier.width(12.dp))
           Text(
-            text = "RETRY",
+            text = "重试",
             color = SignalKit.paper,
             fontFamily = SignalKit.sans,
             fontWeight = FontWeight.SemiBold,
@@ -436,48 +395,92 @@ fun BusinessWebViewScreen(
       }
     }
 
-    if (rendererCrashed) {
-      Box(
-        modifier = Modifier.fillMaxSize().background(SignalKit.field),
-        contentAlignment = Alignment.Center,
-      ) {
-        Column(
-          horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(12.dp),
-          modifier = Modifier.padding(24.dp),
+    when {
+      rendererCrashed -> {
+        Box(
+          modifier = Modifier.fillMaxSize().background(SignalKit.field),
+          contentAlignment = Alignment.Center,
         ) {
-          Text(
-            "Web renderer stopped unexpectedly.",
-            color = SignalKit.paper,
-            fontFamily = SignalKit.sans,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Medium,
-          )
-          Text(
-            "TAP TO RELOAD",
-            color = SignalKit.accent,
-            fontFamily = SignalKit.sans,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 12.sp,
-            modifier =
-              Modifier
-                .clickable {
-                  rendererCrashed = false
-                  renderGeneration += 1
-                }
-                .padding(12.dp),
-          )
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(24.dp),
+          ) {
+            Text(
+              "WebView 渲染进程意外停止。",
+              color = SignalKit.paper,
+              fontFamily = SignalKit.sans,
+              fontSize = 15.sp,
+              fontWeight = FontWeight.Medium,
+            )
+            Text(
+              "点按重新加载",
+              color = SignalKit.accent,
+              fontFamily = SignalKit.sans,
+              fontWeight = FontWeight.SemiBold,
+              fontSize = 12.sp,
+              modifier =
+                Modifier
+                  .clickable { recreateGeneration += 1 }
+                  .padding(12.dp),
+            )
+          }
         }
       }
-    } else {
-      AndroidView(
-        factory = { webView },
-        modifier =
-          Modifier
-            .fillMaxWidth()
-            .weight(1f)
-            .background(Color.White),
-      )
+
+      !ownsWebView -> {
+        Box(
+          modifier = Modifier.fillMaxSize().background(SignalKit.field),
+          contentAlignment = Alignment.Center,
+        ) {
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(24.dp),
+          ) {
+            Text(
+              "此页面正在另一个 Hatch 窗口中显示。",
+              color = SignalKit.paper,
+              fontFamily = SignalKit.sans,
+              fontSize = 15.sp,
+              fontWeight = FontWeight.Medium,
+            )
+            Text(
+              "切换至此窗口",
+              color = SignalKit.accent,
+              fontFamily = SignalKit.sans,
+              fontWeight = FontWeight.SemiBold,
+              fontSize = 13.sp,
+              modifier =
+                Modifier
+                  .clip(RoundedCornerShape(10.dp))
+                  .background(SignalKit.surface)
+                  .border(1.dp, SignalKit.hairline, RoundedCornerShape(10.dp))
+                  .clickable { reclaimGeneration += 1 }
+                  .padding(horizontal = 16.dp, vertical = 10.dp),
+            )
+          }
+        }
+      }
+
+      else -> {
+        AndroidView(
+          factory = {
+            (managed.webView.parent as? ViewGroup)?.removeView(managed.webView)
+            managed.webView
+          },
+          update = { view ->
+            if (view.parent == null) {
+              // Compose attaches the returned View automatically.
+            }
+          },
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .weight(1f)
+              .background(Color.White),
+        )
+      }
     }
   }
 }

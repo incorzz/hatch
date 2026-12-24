@@ -346,14 +346,6 @@ private fun TactileTwoPane(
 private fun TactileStatus(state: HatchUiState, actions: TunnelActions, uptime: Long) {
   val tunnel = state.tunnel
   when (tunnel.phase) {
-    Phase.NEEDS_AUTH ->
-      LetterpressNotice(
-        title = "Sign the letter.",
-        body =
-          "Prove it is you with a one-time code. Hatch keeps the door ajar until you come back.",
-        cta = "CONTINUE IN BROWSER",
-        onCta = actions::reauthenticate,
-      )
     Phase.NEEDS_HOST_KEY -> Unit
     Phase.ERROR -> {
       val error = tunnel.error
@@ -526,7 +518,6 @@ private fun EndpointMeta(state: HatchUiState, roomy: Boolean = false) {
     MicroLabel(
       text =
         when {
-          config.useCloudflareAccess -> "CLOUDFLARE ACCESS · EMAIL OTP"
           config.authMode == SshAuthMode.PASSWORD -> "DIRECT SSH · PASSWORD AUTH"
           else -> "DIRECT SSH · KEY AUTH"
         },
@@ -580,7 +571,7 @@ private fun CaptionZone(
           )
         }
       Phase.RETRYING -> RetryCaption(tunnel)
-      Phase.NEEDS_AUTH, Phase.NEEDS_HOST_KEY, Phase.ERROR -> Unit
+      Phase.NEEDS_HOST_KEY, Phase.ERROR -> Unit
       Phase.IDLE ->
         MicroLabel(
           text = "SSH · 127.0.0.1:3080 · NOTHING EXPOSED",
@@ -632,7 +623,6 @@ private fun RetryCaption(tunnel: TunnelState) {
 private fun busyLabel(phase: Phase, tunnel: TunnelState): String =
   when (phase) {
     Phase.CHECKING -> "CHECKING THE ENDPOINT"
-    Phase.AUTHENTICATING -> "VALIDATING THE CODE"
     Phase.CONNECTING -> "OPENING THE TRANSPORT"
     Phase.WAITING_FOR_NETWORK -> "OFFLINE · ${tunnel.networkType.uppercase()}"
     Phase.STOPPING -> "RELEASING THE PORT"
@@ -735,9 +725,7 @@ private fun phaseTag(phase: Phase): String =
   when (phase) {
     Phase.IDLE -> "SEALED"
     Phase.CHECKING -> "LOOKING"
-    Phase.NEEDS_AUTH -> "SEALED"
     Phase.NEEDS_HOST_KEY -> "UNVERIFIED"
-    Phase.AUTHENTICATING -> "CHECKING"
     Phase.CONNECTING -> "OPENING"
     Phase.CONNECTED -> "LIVE"
     Phase.DEGRADED -> "THIN"

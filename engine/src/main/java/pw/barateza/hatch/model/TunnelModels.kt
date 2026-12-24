@@ -10,15 +10,11 @@ package pw.barateza.hatch.model
 enum class Phase {
   /** Nothing running. */
   IDLE,
-  /** Looking up the endpoint / checking for a cached Access token. */
+  /** Checking the SSH endpoint and network. */
   CHECKING,
-  /** The endpoint needs a Cloudflare Access login before we can connect. */
-  NEEDS_AUTH,
   /** First contact with this host; the SHA-256 fingerprint must be approved by the user. */
   NEEDS_HOST_KEY,
-  /** The user finished the browser login and the engine is validating it. */
-  AUTHENTICATING,
-  /** Access is cleared; opening the transport and running the SSH handshake. */
+  /** Opening the TCP socket and running the SSH handshake. */
   CONNECTING,
   /** Tunnel is up and forwarding. */
   CONNECTED,
@@ -44,7 +40,6 @@ enum class Quality {
 }
 
 enum class ErrorKind {
-  ACCESS_AUTH,
   HOST_KEY,
   SSH_AUTH,
   NETWORK,
@@ -101,8 +96,6 @@ data class TunnelState(
   val retryDelayMs: Long? = null,
   /** Milliseconds until the next automatic attempt; ticked by the UI layer. */
   val retryRemainingMs: Long? = null,
-  /** Cloudflare Access login URL to open when [phase] is [Phase.NEEDS_AUTH]. */
-  val authUrl: String? = null,
   /** Present when [phase] is [Phase.NEEDS_HOST_KEY]; the UI must show and approve the pin. */
   val hostKeyChallenge: HostKeyChallenge? = null,
   val error: TunnelError? = null,
@@ -127,7 +120,6 @@ data class TunnelState(
     private val BUSY_PHASES =
       setOf(
         Phase.CHECKING,
-        Phase.AUTHENTICATING,
         Phase.CONNECTING,
         Phase.RETRYING,
         Phase.WAITING_FOR_NETWORK,
@@ -149,7 +141,6 @@ data class TunnelConfig(
   val host: String = "",
   val sshPort: Int = HostEndpoint.DEFAULT_SSH_PORT,
   val sshUser: String = "",
-  val useCloudflareAccess: Boolean = false,
   val localPort: Int = 3080,
   /** Optional authenticated harness URL, e.g. http://127.0.0.1:3080/?token=… */
   val harnessUrl: String = "",
@@ -175,7 +166,7 @@ data class TunnelConfig(
   override fun toString(): String =
     "TunnelConfig(" +
       "host=$host, sshPort=$sshPort, sshUser=$sshUser, " +
-      "useCloudflareAccess=$useCloudflareAccess, localPort=$localPort, " +
+      "localPort=$localPort, " +
       "harnessUrl=${redact(harnessUrl)}, remoteHost=$remoteHost, remotePort=$remotePort, " +
       "authMode=$authMode, privateKey=${redact(privateKey)}, " +
       "keyPassphrase=${redact(keyPassphrase)}, password=${redact(password)}, " +
@@ -183,4 +174,21 @@ data class TunnelConfig(
       "jitter=$jitter, keepAliveSeconds=$keepAliveSeconds, adaptive=$adaptive, demoMode=$demoMode)"
 
   private fun redact(secret: String): String = if (secret.isEmpty()) "<empty>" else "<redacted>"
+}
+
+/** A named Hatch SSH tunnel and workspace configuration persisted independently per profile. */
+data class TunnelProfile(
+  val id: String,
+  val name: String = "",
+  val config: TunnelConfig = TunnelConfig(),
+  val userDisconnected: Boolean = true,
+) {
+  val displayName: String
+    get() =
+      name.trim().takeIf { it.isNotEmpty() }
+        ?: config.hostEndpoint.takeIf { it.connectHost.isNotBlank() }?.displayLabel
+        ?: "未命名配置"
+
+  override fun toString(): String =
+    "TunnelProfile(id=$id, name=$name, userDisconnected=$userDisconnected, config=$config)"
 }

@@ -37,17 +37,17 @@
 
 - [x] 将 `app` 与 `engine` 的 `minSdk` 升级至 36（Android 16），移除低版本兼容分支与旧版明文迁移代码；在 [libs.versions.toml](../gradle/libs.versions.toml) 中补充 `androidx.biometric`、`androidx.fragment`、`androidx.webkit` 与 `kotlinx-serialization-json`。
 - [x] 将 [.github/workflows/android.yml](../.github/workflows/android.yml) 与 [README.md](../README.md) 的构建 JDK 同步升级至 OpenJDK 25 LTS（字节码目标保持 17）。
-- [x] 新增 `sshPort`，贯穿设置页、配置保存与读取、参数校验、TCP 连接和 JSch 握手。三个端口均校验为 1–65535，正确处理 IPv6 字面量的括号去除（连接）与展示（`[ipv6]:port`）。Cloudflare 的 WebSocket 入口保持独立。
+- [x] 新增 `sshPort`，贯穿设置页、配置保存与读取、参数校验、TCP 连接和 JSch 握手。三个端口均校验为 1–65535，正确处理 IPv6 字面量的括号去除（连接）与展示（`[ipv6]:port`）。
 - [x] [HostKeyFingerprint](../engine/src/main/java/pw/barateza/hatch/engine/HostKeyFingerprint.kt) 直接改用 OpenSSH 兼容的 `SHA256:` 加标准 Base64（无末尾填充），不保留旧版 Base64URL 兼容。
-- [x] [HostKeyStore](../engine/src/main/java/pw/barateza/hatch/engine/HostKeyStore.kt) 按传输模式（直连 / Cloudflare）、规范化主机和端口区分端点记录，兼容 IPv6。[HostKeyChallenge](../engine/src/main/java/pw/barateza/hatch/model/TunnelModels.kt) 携带完整端点信息，核对、保存、查询和忘记指纹统一使用同一端点，避免审批期间配置变更导致错绑。密钥变化时拒绝连接，禁止自动替换。
-- [x] 默认采用直连 SSH（`useCloudflareAccess = false`），将 Cloudflare Access 收入高级设置，保留私钥、密码认证与 Tailscale 预检；实测 Android 16 下 `ssh-ed25519` 主机密钥与客户端私钥支持（如 JSch 需要额外加密提供方则按需引入）。
+- [x] [HostKeyStore](../engine/src/main/java/pw/barateza/hatch/engine/HostKeyStore.kt) 按规范化主机和端口区分端点记录，兼容 IPv6。[HostKeyChallenge](../engine/src/main/java/pw/barateza/hatch/model/TunnelModels.kt) 携带完整端点信息，核对、保存、查询和忘记指纹统一使用同一端点，避免审批期间配置变更导致错绑。密钥变化时拒绝连接，禁止自动替换。
+- [x] 仅通过 TCP 直连 SSH，支持私钥和密码认证。
 
 ### 2.2 切网、重连与后台运行
 
-- [x] [NetworkMonitor](../engine/src/main/java/pw/barateza/hatch/engine/NetworkMonitor.kt) 改用 [Android 默认网络回调](https://developer.android.com/develop/connectivity/network-ops/reading-network-state)（`registerDefaultNetworkCallback`），记录 `Network` 身份或 `networkHandle`。忽略备用网络上线、重复通知和旧网络迟到事件；以 `NET_CAPABILITY_INTERNET` 判定在线，不将 `NET_CAPABILITY_VALIDATED` 作为前提（避免内网/国内 Wi-Fi 误判离线），并兼顾 Tailscale VPN 下的行为。
+- [x] [NetworkMonitor](../engine/src/main/java/pw/barateza/hatch/engine/NetworkMonitor.kt) 改用 [Android 默认网络回调](https://developer.android.com/develop/connectivity/network-ops/reading-network-state)（`registerDefaultNetworkCallback`），记录 `Network` 身份或 `networkHandle`。忽略备用网络上线、重复通知和旧网络迟到事件；以 `NET_CAPABILITY_INTERNET` 判定在线，不将 `NET_CAPABILITY_VALIDATED` 作为前提（避免内网/国内 Wi-Fi 误判离线）。
 - [x] 引擎在握手、已连接、退避等待三个阶段都通过**事件驱动**响应默认网络更换（不再依赖 `monitorConnection` 的 1 秒轮询），立即打断旧连接、清空 OkHttp 连接池、取消过时任务，在新网络可用后立刻尝试一次且不消耗普通失败重试次数。
 - [x] 确保旧 JSch 会话及 `127.0.0.1:<localPort>` 本地监听完全关闭后再执行新会话的 `setPortForwardingL`，避免短暂端口释放竞态触发 `BindException` 并被 [ErrorClassifier](../engine/src/main/java/pw/barateza/hatch/engine/ErrorClassifier.kt) 误判为致命错误 `PORT_IN_USE`。
-- [x] 补齐直连 SSH 模式下的连接活性监控与基础状态观测（当前 RTT/流量/自适应仅绑定在 Cloudflare WebSocket 的 `DuctSocket` 上），并合理收敛直连保活探测超时。
+- [x] 用 TCP 建连耗时估算 RTT，统计 SSH 上下行流量，并通过 SSH 保活和默认网络回调监测连接。
 - [x] 保留 SSH 保活、前台服务、唤醒锁和可选的电池优化设置。更新 [TunnelService](../app/src/main/java/pw/barateza/hatch/service/TunnelService.kt) 的通知正文显示实际绑定端口；修复系统粘性重启（`intent == null`）但用户上次已主动断开（`KEY_DESIRED == false`）时仍启动前台服务和持锁的问题。
 - [ ] **性能目标**：系统报告新默认网络可用后 1 秒内发起重连。分别记录发起重连、SSH 转发就绪、网页数据恢复三个耗时，以真机实测为准。
 
@@ -76,8 +76,7 @@
 
 ### 2.5 兼容、隐私与清理
 
-- [x] 保留 Cloudflare Access 时，解析登录入口 URL，要求 HTTPS 并严格核对 Cloudflare Access 域名边界或目标主机上的 `/cdn-cgi/access/` 路径。统一复用引擎的 `Jwt.isUsable` 判断有效期，移除 [AuthActivity](../app/src/main/java/pw/barateza/hatch/ui/auth/AuthActivity.kt) 中重复的正则解码；修复用户在 `AuthActivity` 取消登录（`RESULT_CANCELED`）后引擎长期卡在 `NEEDS_AUTH` 与前台服务不退出的问题。
-- [x] 使用 `androidx.webkit` 的 [WebView 多配置文件](https://developer.android.com/reference/androidx/webkit/Profile) 将 `AuthActivity` 与业务页的 Cookie、WebStorage 彻底隔离；`AuthActivity` 清理状态时仅清理其专属 Profile，并在调用 `deleteProfile` 前先销毁对应 WebView。
+- [x] 在支持多配置文件的设备上，业务 WebView 使用独立的 `hatch-business` 配置文件。
 - [x] 为 `TunnelConfig` 覆盖脱敏 `toString()`，遮蔽私钥、口令、密码和带凭证 URL。传给 JSch 的临时凭据字节数组在使用完毕后清零。诊断信息与日志不记录挑战签名、Cookie 或令牌。
 - [x] 保留 `allowBackup=false`，在 [data_extraction_rules.xml](../app/src/main/res/xml/data_extraction_rules.xml) 的 `<cloud-backup>` 与 `<device-transfer>` 中对 `root`、`file`、`database`、`sharedpref`、`external` 全部排除 `.` 并在 Manifest 挂载，完整覆盖所有配置、主机指纹、凭据与 WebView `app_webview/` 会话数据。实现时同步更新 [威胁模型](threat-model.md) 和 [隐私说明](privacy.md)。
 
@@ -126,7 +125,7 @@ sequenceDiagram
 | 阶段 | 可验证的完成条件 |
 |---|---|
 | 1 · 构建基线 | 将 `minSdk` 升级为 36，本地与 CI 统一使用 OpenJDK 25 LTS、Android SDK 37 和仓库自带 Gradle Wrapper（字节码目标保持 17）。按 [项目构建说明](../README.md#build-and-test) 跑通单测、Lint 和调试 APK 构建。 |
-| 2 · 直连与主机信任 | 默认直连 SSH，用同一主机的 22 和 2222 分别连接（含 IPv6 验证）。指纹与 `ssh-keygen -lf` 完全一致，不同端口与 Cloudflare 入口独立确认，任一已信任端点换钥都拒绝连接，并验证 `ssh-ed25519` 支持。 |
+| 2 · 直连与主机信任 | 默认直连 SSH，用同一主机的 22 和 2222 分别连接（含 IPv6 验证）。指纹与 `ssh-keygen -lf` 完全一致，不同端口独立确认，任一已信任端点换钥都拒绝连接，并验证 `ssh-ed25519` 支持。 |
 | 3 · 网络恢复 | 真机覆盖 Wi-Fi ↔ 蜂窝、Wi-Fi A → B、完全离线、快速往返切换和手动停止。核对三个耗时指标：1 秒内发起重连、旧端口无竞态 `FATAL`、重复回调不多连、离线不耗重试次数、停止后服务不自启。 |
 | 4 · 全屏业务页 | 用测试页面验证非默认端口、通知正文、导航限制、Multi-Profile 隔离、`FLAG_SECURE` 与配置变更保活。验证切网重连提示条、输入保留、`hatch-reconnected` 事件、`/auth/login` 拦截以及切换目标后旧会话和存储彻底清空。 |
 | 5 · 客户端认证 | 后端就绪前用测试替身验证完整流程：生成并复制公钥、冷启动自动建隧道并触发 `BiometricPrompt` 逐次签名、Cookie 写入与首页加载、主动取消、密钥失效重生成、主动断开后不自动弹窗。测试替身仅用于测试构建。 |

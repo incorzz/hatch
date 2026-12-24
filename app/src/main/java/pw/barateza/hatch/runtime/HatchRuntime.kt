@@ -2,23 +2,45 @@ package pw.barateza.hatch.runtime
 
 import android.content.Context
 import pw.barateza.hatch.engine.TunnelEngine
+import pw.barateza.hatch.shortcut.ProfileShortcuts
+import pw.barateza.hatch.ui.web.BusinessWebViewPool
 
 /**
- * Process-scoped service locator. A shipping app would use DI; the prototype
- * keeps it to one object so the foreground service and Compose UI share the
- * same engine instance.
+ * Process-scoped service locator shared across `MainActivity`, any document-launched
+ * `ShortcutWorkspaceActivity` instances, and the background `TunnelService`.
  */
 object HatchRuntime {
-  private var instance: TunnelController? = null
+  private var controllerInstance: TunnelController? = null
+  private var webViewPoolInstance: BusinessWebViewPool? = null
+  private var shortcutsInstance: ProfileShortcuts? = null
 
   fun init(context: Context, engineFactory: (Context) -> TunnelEngine) {
-    if (instance == null) {
-      instance = TunnelController(context.applicationContext, engineFactory)
+    val appContext = context.applicationContext
+    if (webViewPoolInstance == null) {
+      webViewPoolInstance = BusinessWebViewPool(appContext)
+    }
+    if (shortcutsInstance == null) {
+      shortcutsInstance = ProfileShortcuts(appContext)
+    }
+    if (controllerInstance == null) {
+      controllerInstance =
+        TunnelController(
+          appContext = appContext,
+          realEngineFactory = engineFactory,
+          webViewPool = webViewPoolInstance,
+          shortcutSync = shortcutsInstance!!,
+        )
     }
   }
 
   val controller: TunnelController
-    get() = instance ?: error("HatchRuntime.init() was not called")
+    get() = controllerInstance ?: error("HatchRuntime.init() was not called")
 
-  fun peek(): TunnelController? = instance
+  val webViewPool: BusinessWebViewPool
+    get() = webViewPoolInstance ?: error("HatchRuntime.init() was not called")
+
+  val shortcuts: ProfileShortcuts
+    get() = shortcutsInstance ?: error("HatchRuntime.init() was not called")
+
+  fun peek(): TunnelController? = controllerInstance
 }

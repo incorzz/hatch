@@ -111,23 +111,13 @@ internal fun tactileCopy(phase: Phase): TactileCopy =
     )
     Phase.CHECKING -> TactileCopy(
       "Checking the ", "door", ".",
-      "Looking for the endpoint and any Access token kept from last time.",
+      "Checking the SSH host and network.",
       "wait", "PLEASE WAIT",
-    )
-    Phase.NEEDS_AUTH -> TactileCopy(
-      "A letter is ", "on its way", ".",
-      "Cloudflare Access would like to meet you first. We sent a single-use code to your inbox.",
-      "letter", "READ THE NOTE",
     )
     Phase.NEEDS_HOST_KEY -> TactileCopy(
       "A stranger is ", "at the door", ".",
       "This host is new. Compare the fingerprint before you let Hatch in.",
       "who?", "CHECK THE NOTE",
-    )
-    Phase.AUTHENTICATING -> TactileCopy(
-      "Verifying the ", "seal", ".",
-      "The code came back clean. The edge is checking our stamp.",
-      "wait", "PLEASE WAIT",
     )
     Phase.CONNECTING -> TactileCopy(
       "Opening the ", "hatch", "…",
@@ -677,43 +667,6 @@ private val LetterpressTitle =
     color = Tactile.ink,
     shadow = Shadow(color = Color(0x2E2B261E), offset = Offset(0.6f, 1.3f), blurRadius = 0.5f),
   )
-
-/** NEEDS_AUTH: a printed notice, impressed into the paper. */
-@Composable
-internal fun LetterpressNotice(
-  title: String,
-  body: String,
-  cta: String,
-  onCta: () -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  Box(
-    modifier =
-      modifier
-        .fillMaxWidth()
-        .clip(RoundedCornerShape(2.dp))
-        .background(Tactile.notice)
-        .border(1.dp, Tactile.ink.copy(alpha = 0.26f), RoundedCornerShape(2.dp))
-        .padding(horizontal = 16.dp, vertical = 12.dp),
-  ) {
-    Column {
-      Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-        MicroLabel("CLOUDFLARE ACCESS", color = Tactile.clayInk, size = TactileType.Docket, spacing = TactileType.TrackingLabel)
-        MicroLabel("ONE-TIME CODE", color = Tactile.ink.copy(alpha = Tactile.Muted), size = TactileType.Docket, spacing = TactileType.TrackingLabel)
-      }
-      Spacer(Modifier.height(8.dp))
-      Rule(color = Tactile.ink.copy(alpha = 0.32f))
-      Spacer(Modifier.height(1.dp))
-      Rule(color = Tactile.ink.copy(alpha = 0.12f))
-      Spacer(Modifier.height(10.dp))
-      Text(text = title, style = LetterpressTitle)
-      Spacer(Modifier.height(5.dp))
-      Text(body, color = Tactile.ink.copy(alpha = 0.76f), fontFamily = Inter, fontSize = TactileType.NoticeBody.sp, lineHeight = TactileType.NoticeBodyLine.sp)
-      Spacer(Modifier.height(10.dp))
-      SolidAction(label = cta, onClick = onCta)
-    }
-  }
-}
 
 /** ERROR: a warm stamp, set slightly off-square. */
 @Composable

@@ -100,7 +100,6 @@ fun SettingsScreen(
 ) {
   var draft by remember(config) { mutableStateOf(config) }
   var showSecrets by remember { mutableStateOf(false) }
-  var advancedOpen by remember(config) { mutableStateOf(config.useCloudflareAccess) }
   var hostKeyRevision by remember { mutableIntStateOf(0) }
   var confirmRegenerateKey by remember { mutableStateOf(false) }
   var draftLockTimeout by remember(lockTimeoutSeconds) { mutableIntStateOf(lockTimeoutSeconds) }
@@ -117,8 +116,8 @@ fun SettingsScreen(
 
   val parsePort: (String) -> Int? = { it.toIntOrNull()?.takeIf { p -> p in 1..65535 } }
   val activeEndpoint =
-    remember(draft.host, sshPort, draft.useCloudflareAccess) {
-      HostEndpoint.from(draft.copy(sshPort = parsePort(sshPort) ?: draft.sshPort))
+    remember(draft.host, sshPort) {
+      HostEndpoint.direct(draft.host, parsePort(sshPort) ?: draft.sshPort)
     }
   val hostKeyFingerprint =
     remember(activeEndpoint, hostKeyRevision) {
@@ -129,7 +128,8 @@ fun SettingsScreen(
       activeEndpoint.connectHost.none(Char::isWhitespace) &&
       !activeEndpoint.connectHost.contains('[') &&
       !activeEndpoint.connectHost.contains(']') &&
-      (draft.useCloudflareAccess || !HostEndpoint.hasUnexpectedPortSuffix(activeEndpoint.connectHost))
+      '/' !in activeEndpoint.connectHost &&
+      !HostEndpoint.hasUnexpectedPortSuffix(activeEndpoint.connectHost)
   val valid =
     hostValid &&
       draft.sshUser.isNotBlank() &&
@@ -143,7 +143,7 @@ fun SettingsScreen(
       modifier =
         modifier
           .fillMaxSize()
-          .semantics { paneTitle = "Settings" }
+          .semantics { paneTitle = "设置" }
           // The sheet is opaque: swallow taps on blank space so they cannot reach the switch behind.
           .pointerInput(Unit) { detectTapGestures { } },
       color = SignalKit.field,
@@ -162,7 +162,7 @@ fun SettingsScreen(
         Row(verticalAlignment = Alignment.CenterVertically) {
           Column(Modifier.weight(1f)) {
             Text(
-              "Settings",
+              "设置",
               color = SignalKit.paper,
               fontFamily = SignalKit.sans,
               fontWeight = FontWeight.W600,
@@ -170,36 +170,36 @@ fun SettingsScreen(
               letterSpacing = (-1).sp,
             )
             Text(
-              "Target changes disconnect and clear the active web session",
+              "更改连接目标会断开隧道并清除当前网页会话",
               color = SignalKit.muted,
               fontFamily = SignalKit.sans,
               fontSize = 12.sp,
             )
           }
           IconButton(onClick = onClose) {
-            Icon(Icons.Rounded.Close, contentDescription = "Close settings", tint = SignalKit.muted)
+            Icon(Icons.Rounded.Close, contentDescription = "关闭设置", tint = SignalKit.muted)
           }
         }
 
         Spacer(Modifier.height(18.dp))
 
-        Section("ENDPOINT")
+        Section("连接目标")
         Field(
-          label = "SSH host",
+          label = "SSH 主机",
           value = draft.host,
           onChange = { draft = draft.copy(host = it.trim()) },
-          placeholder = "ssh.example.com or 2001:db8::1",
+          placeholder = "ssh.example.com 或 2001:db8::1",
         )
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
           Field(
-            label = "SSH user",
+            label = "SSH 用户名",
             value = draft.sshUser,
             onChange = { draft = draft.copy(sshUser = it.trim()) },
             placeholder = "user",
             modifier = Modifier.weight(1.35f),
           )
           Field(
-            label = "SSH port",
+            label = "SSH 端口",
             value = sshPort,
             onChange = { sshPort = it.filter(Char::isDigit).take(5) },
             placeholder = "22",
@@ -207,21 +207,11 @@ fun SettingsScreen(
             keyboardType = KeyboardType.Number,
           )
         }
-        if (draft.useCloudflareAccess) {
-          Text(
-            "Cloudflare Access is enabled in Advanced: SSH runs over wss:// (port 443). SSH port applies when using direct TCP.",
-            color = SignalKit.muted,
-            fontFamily = SignalKit.sans,
-            fontSize = 10.5.sp,
-            lineHeight = 15.sp,
-          )
-          Spacer(Modifier.height(6.dp))
-        }
 
-        Section("LOCAL FORWARD")
+        Section("本地端口转发")
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
           Field(
-            label = "Listen on port",
+            label = "本地监听端口",
             value = localPort,
             onChange = { localPort = it.filter(Char::isDigit).take(5) },
             placeholder = "3080",
@@ -229,7 +219,7 @@ fun SettingsScreen(
             keyboardType = KeyboardType.Number,
           )
           Field(
-            label = "Remote host",
+            label = "远程主机",
             value = remoteHost,
             onChange = { remoteHost = it.trim() },
             placeholder = "127.0.0.1",
@@ -238,7 +228,7 @@ fun SettingsScreen(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
           Field(
-            label = "Remote port",
+            label = "远程端口",
             value = remotePort,
             onChange = { remotePort = it.filter(Char::isDigit).take(5) },
             placeholder = "3080",
@@ -248,19 +238,19 @@ fun SettingsScreen(
           Spacer(Modifier.weight(1f))
         }
         Text(
-          "Binds 127.0.0.1:$localPort only. Hatch opens the forwarded service inside its fullscreen in-app WebView.",
+          "仅监听 127.0.0.1:$localPort。Hatch 会在应用内用 WebView 全屏打开转发的服务。",
           color = SignalKit.muted,
           fontFamily = SignalKit.sans,
           fontSize = 10.5.sp,
           lineHeight = 15.sp,
         )
 
-        Section("SSH AUTHENTICATION")
+        Section("SSH 认证")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.selectableGroup()) {
-          AuthChip("Private key", draft.authMode == SshAuthMode.KEY, Modifier.weight(1f)) {
+          AuthChip("私钥", draft.authMode == SshAuthMode.KEY, Modifier.weight(1f)) {
             draft = draft.copy(authMode = SshAuthMode.KEY)
           }
-          AuthChip("Password", draft.authMode == SshAuthMode.PASSWORD, Modifier.weight(1f)) {
+          AuthChip("密码", draft.authMode == SshAuthMode.PASSWORD, Modifier.weight(1f)) {
             draft = draft.copy(authMode = SshAuthMode.PASSWORD)
           }
         }
@@ -271,7 +261,7 @@ fun SettingsScreen(
             value = draft.privateKey,
             onValueChange = { draft = draft.copy(privateKey = it) },
             modifier = Modifier.fillMaxWidth().height(130.dp),
-            label = { Text("OpenSSH / PEM private key") },
+            label = { Text("OpenSSH / PEM 私钥") },
             placeholder = { Text("-----BEGIN OPENSSH PRIVATE KEY-----", fontSize = 11.sp) },
             textStyle = androidx.compose.ui.text.TextStyle(fontFamily = SignalKit.sans, fontSize = 11.sp, lineHeight = 15.sp),
             visualTransformation = keyMask,
@@ -281,14 +271,14 @@ fun SettingsScreen(
           )
           Spacer(Modifier.height(10.dp))
           Field(
-            label = "Key passphrase (optional)",
+            label = "私钥口令（可选）",
             value = draft.keyPassphrase,
             onChange = { draft = draft.copy(keyPassphrase = it) },
             placeholder = "••••••••",
             visualTransformation = if (showSecrets) VisualTransformation.None else PasswordVisualTransformation(),
           )
           Text(
-            "Paste an RSA or ECDSA key. Ed25519 keys depend on the device's crypto providers — a real build must bundle a supported provider.",
+            "请粘贴 RSA 或 ECDSA 私钥。能否使用 Ed25519 取决于设备的加密提供程序。",
             color = SignalKit.muted,
             fontFamily = SignalKit.sans,
             fontSize = 10.5.sp,
@@ -296,7 +286,7 @@ fun SettingsScreen(
           )
         } else {
           Field(
-            label = "SSH password",
+            label = "SSH 密码",
             value = draft.password,
             onChange = { draft = draft.copy(password = it) },
             placeholder = "••••••••",
@@ -304,13 +294,13 @@ fun SettingsScreen(
           )
         }
         ToggleRow(
-          title = "Reveal secrets",
-          subtitle = "Shows the key or password on screen. Screenshots are blocked while settings are open.",
+          title = "显示明文",
+          subtitle = "显示私钥、口令或密码。打开设置时禁止截屏。",
           checked = showSecrets,
           onChange = { showSecrets = it },
         )
 
-        Section("SSH HOST KEY")
+        Section("SSH 主机密钥")
         if (activeEndpoint.connectHost.isNotBlank()) {
           Text(
             activeEndpoint.securityLabel,
@@ -322,7 +312,7 @@ fun SettingsScreen(
           Spacer(Modifier.height(4.dp))
         }
         Text(
-          hostKeyFingerprint ?: "No host key pinned yet. The next connection will show a fingerprint for approval.",
+          hostKeyFingerprint ?: "尚未信任此主机。下次连接时，请核对主机密钥指纹。",
           color = if (hostKeyFingerprint == null) SignalKit.muted else SignalKit.accent,
           fontFamily = SignalKit.sans,
           fontSize = 10.5.sp,
@@ -331,21 +321,21 @@ fun SettingsScreen(
         if (hostKeyFingerprint != null) {
           Spacer(Modifier.height(8.dp))
           KeepAliveRow(
-            title = "Forget pinned key",
-            subtitle = "The next connection will ask you to approve ${activeEndpoint.securityLabel} again. Use only after a planned server rekey.",
-            action = "FORGET",
+            title = "移除已信任的主机密钥",
+            subtitle = "下次连接 ${activeEndpoint.securityLabel} 时需重新核对指纹。请先确认服务器已按计划更换密钥。",
+            action = "移除",
             onAction = {
               onForgetHostKey(activeEndpoint)
               hostKeyRevision += 1
             },
-            actionDescription = "Forget pinned host key for ${activeEndpoint.securityLabel}",
+            actionDescription = "移除 ${activeEndpoint.securityLabel} 已信任的主机密钥",
           )
         }
 
-        Section("BUSINESS LOGIN KEY")
+        Section("业务登录密钥")
         if (deviceKeyInfo == null) {
           Text(
-            "No device signing key generated yet. Generate a non-exportable Android Keystore ECDSA P-256 key and manually register its public key on your business server.",
+            "尚未生成设备签名密钥。请在 Android Keystore 中生成不可导出的 ECDSA P-256 密钥，并手动将公钥注册到业务服务器。",
             color = SignalKit.muted,
             fontFamily = SignalKit.sans,
             fontSize = 11.sp,
@@ -353,11 +343,11 @@ fun SettingsScreen(
           )
           Spacer(Modifier.height(8.dp))
           KeepAliveRow(
-            title = "Generate device signing key",
-            subtitle = "Protected by per-use strong biometrics (fingerprint / strong face). Private key never leaves Android Keystore.",
-            action = "GENERATE",
+            title = "生成设备签名密钥",
+            subtitle = "每次签名都需验证指纹或使用高安全级别的人脸解锁。私钥始终保存在 Android Keystore 中。",
+            action = "生成",
             onAction = onGenerateDeviceKey,
-            actionDescription = "Generate business login ECDSA key",
+            actionDescription = "生成业务登录用的 ECDSA 密钥",
           )
         } else {
           Row(
@@ -366,13 +356,13 @@ fun SettingsScreen(
             verticalAlignment = Alignment.CenterVertically,
           ) {
             Text(
-              "KEY ID · ${deviceKeyInfo.keyId}",
+              "keyId · ${deviceKeyInfo.keyId}",
               style = SignalKit.figures,
               color = SignalKit.paper,
               fontSize = 11.5.sp,
             )
             Text(
-              if (deviceKeyInfo.invalidated) "INVALIDATED" else "ACTIVE",
+              if (deviceKeyInfo.invalidated) "已失效" else "有效",
               color = if (deviceKeyInfo.invalidated) SignalKit.fault else SignalKit.accent,
               fontFamily = SignalKit.sans,
               fontWeight = FontWeight.SemiBold,
@@ -400,77 +390,55 @@ fun SettingsScreen(
           }
           Spacer(Modifier.height(8.dp))
           KeepAliveRow(
-            title = "Copy keyId & PEM public key",
-            subtitle = "Paste this public key into your business server configuration.",
-            action = "COPY",
+            title = "复制 keyId 和 PEM 公钥",
+            subtitle = "请将公钥粘贴到业务服务器配置中。",
+            action = "复制",
             onAction = onCopyDevicePublicKey,
-            actionDescription = "Copy device keyId and public key",
+            actionDescription = "复制设备的 keyId 和公钥",
           )
           KeepAliveRow(
-            title = "Regenerate device key",
-            subtitle = "Creates a new Keystore keypair and clears the current business session. Update your server afterwards.",
-            action = "REGENERATE",
+            title = "重新生成设备密钥",
+            subtitle = "生成新的密钥对并清除当前业务会话。之后需更新服务器配置。",
+            action = "重新生成",
             onAction = { confirmRegenerateKey = true },
-            actionDescription = "Regenerate business login key",
+            actionDescription = "重新生成业务登录密钥",
           )
         }
         StepperRow(
-          title = "Background lock timeout (s)",
-          subtitle = "Re-verify with biometrics after leaving the app for this long.",
+          title = "后台锁定时间（秒）",
+          subtitle = "在后台停留超过此时间后，需重新通过生物识别验证。",
           value = draftLockTimeout,
           range = 30..600,
           step = 30,
           onChange = { draftLockTimeout = it },
         )
         ToggleRow(
-          title = "Invalidate key on new biometric",
-          subtitle = "Applies to newly generated keys: adding a new fingerprint/face requires regenerating and updating the server.",
+          title = "新增生物识别信息时使密钥失效",
+          subtitle = "仅对之后生成的密钥生效。录入新指纹或人脸后，需重新生成密钥并更新服务器配置。",
           checked = draftInvalidateOnEnroll,
           onChange = { draftInvalidateOnEnroll = it },
         )
         if (DebugAuthTestDouble.isAvailable && onStartDebugAuthTest != null) {
           KeepAliveRow(
-            title = "Debug auth test server",
-            subtitle = "Debug-only loopback server that verifies real ECDSA signatures and serves an interactive test page.",
-            action = "TEST LOGIN",
+            title = "本地认证测试服务",
+            subtitle = "仅限调试版。通过本地回环服务验证真实的 ECDSA 签名，并提供交互式测试页面。",
+            action = "测试登录",
             onAction = onStartDebugAuthTest,
-            actionDescription = "Start debug auth test server",
+            actionDescription = "启动本地认证测试服务",
           )
         }
 
-        Section("ADVANCED")
-        KeepAliveRow(
-          title = "Cloudflare Access",
-          subtitle =
-            if (draft.useCloudflareAccess) {
-              "Enabled · SSH over wss:// (port 443)"
-            } else {
-              "Optional · only needed if SSH is published behind Cloudflare Access"
-            },
-          action = if (advancedOpen) "HIDE" else "SHOW",
-          onAction = { advancedOpen = !advancedOpen },
-          actionDescription = if (advancedOpen) "Hide Cloudflare Access settings" else "Show Cloudflare Access settings",
-        )
-        if (advancedOpen) {
-          ToggleRow(
-            title = "Use Cloudflare Access",
-            subtitle = "Authenticate through the browser, then carry SSH over wss:// (port 443).",
-            checked = draft.useCloudflareAccess,
-            onChange = { draft = draft.copy(useCloudflareAccess = it) },
-          )
-        }
-
-        Section("RESILIENCE")
+        Section("断线重连与保活")
         StepperRow(
-          title = "Max retries",
-          subtitle = "0 means retry forever.",
+          title = "最大重试次数",
+          subtitle = "设为 0 时无限重试。",
           value = draft.maxRetries,
           range = 0..20,
           onChange = { draft = draft.copy(maxRetries = it) },
         )
         StepperRow(
-          title = "Keepalive",
-          subtitle = "Seconds between SSH probes.",
+          title = "SSH 保活间隔（秒）",
+          subtitle = "每隔指定秒数发送一次 SSH 探测包。",
           value = draft.keepAliveSeconds,
           range = 5..120,
           step = 5,
@@ -478,7 +446,7 @@ fun SettingsScreen(
         )
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
           Field(
-            label = "Base delay (ms)",
+            label = "初始延迟（ms）",
             value = draft.baseDelayMs.toString(),
             onChange = { v -> v.toLongOrNull()?.let { draft = draft.copy(baseDelayMs = it.coerceIn(200, 60_000)) } },
             placeholder = "1200",
@@ -486,7 +454,7 @@ fun SettingsScreen(
             keyboardType = KeyboardType.Number,
           )
           Field(
-            label = "Max delay (ms)",
+            label = "最大延迟（ms）",
             value = draft.maxDelayMs.toString(),
             onChange = { v -> v.toLongOrNull()?.let { draft = draft.copy(maxDelayMs = it.coerceIn(1_000, 600_000)) } },
             placeholder = "45000",
@@ -496,7 +464,7 @@ fun SettingsScreen(
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
           Text(
-            "Jitter",
+            "随机抖动",
             color = SignalKit.mutedStrong,
             fontFamily = SignalKit.sans,
             fontSize = 13.sp,
@@ -518,38 +486,38 @@ fun SettingsScreen(
           )
         }
         Text(
-          "Delay curve: ${curvePreview(draft)}",
+          "重试间隔预览：${curvePreview(draft)}",
           color = SignalKit.muted,
           fontFamily = SignalKit.sans,
           fontSize = 10.5.sp,
         )
         ToggleRow(
-          title = "Adaptive link tuning",
-          subtitle = "Shorten keepalive and extend timeouts when RTT, jitter or loss degrade.",
+          title = "自适应调整连接参数",
+          subtitle = "SSH 连接延迟较高时，调整保活间隔并延长重连超时时间。",
           checked = draft.adaptive,
           onChange = { draft = draft.copy(adaptive = it) },
         )
 
-        Section("KEEP ALIVE")
+        Section("后台运行")
         KeepAliveRow(
-          title = "Ongoing notification",
-          subtitle = "Shows the tunnel state and a Disconnect action. Android hides the foreground service without it.",
-          action = "ALLOW",
+          title = "常驻通知",
+          subtitle = "显示隧道状态，可直接断开连接。未授权时，Android 会隐藏前台服务通知。",
+          action = "允许",
           // The runtime prompt happens automatically on first real connect. This button goes to
           // app notification settings, which also works when the permission was denied twice.
           onAction = { openNotificationSettings(context) },
-          actionDescription = "Allow tunnel notifications",
+          actionDescription = "允许隧道通知",
         )
         KeepAliveRow(
-          title = "Battery optimization",
-          subtitle = "Allow Hatch to run unrestricted. Some OEMs also require an app-level battery setting.",
-          action = "ALLOW",
+          title = "电池优化",
+          subtitle = "允许 Hatch 不受电池用量限制。部分设备还需在系统设置中单独允许应用在后台运行。",
+          action = "允许",
           onAction = { requestIgnoreBatteryOptimizations(context) },
-          actionDescription = "Allow unrestricted battery use",
+          actionDescription = "允许不受限制地使用电池",
         )
         Text(
-          "Hatch runs a foreground service with a partial wake lock and reconnects after being " +
-            "killed. Extreme battery saver or an OEM battery manager can still suspend the radio.",
+          "Hatch 通过前台服务和部分唤醒锁保持连接。服务被终止后会自动重连。" +
+            "超级省电模式或厂商的电池管理功能仍可能暂停网络连接。",
           color = SignalKit.muted,
           fontFamily = SignalKit.sans,
           fontSize = 10.5.sp,
@@ -579,10 +547,10 @@ fun SettingsScreen(
           shape = RoundedCornerShape(18.dp),
           colors = ButtonDefaults.buttonColors(containerColor = SignalKit.accent, contentColor = SignalKit.onPaper),
         ) {
-          Text("Save and close", fontFamily = SignalKit.sans, fontWeight = FontWeight.W600, fontSize = 15.sp)
+          Text("保存并关闭", fontFamily = SignalKit.sans, fontWeight = FontWeight.W600, fontSize = 15.sp)
         }
         Text(
-          "Hatch 0.4.0 · SSH credentials & business signing key protected by Android Keystore.",
+          "Hatch 0.4.0 · SSH 凭据和业务签名密钥由 Android Keystore 保护。",
           color = SignalKit.muted,
           fontFamily = SignalKit.sans,
           fontSize = 10.5.sp,
@@ -600,7 +568,7 @@ fun SettingsScreen(
         textContentColor = SignalKit.body,
         title = {
           Text(
-            "Regenerate device key?",
+            "重新生成设备密钥？",
             fontFamily = SignalKit.sans,
             fontWeight = FontWeight.SemiBold,
             fontSize = 20.sp,
@@ -609,7 +577,7 @@ fun SettingsScreen(
         },
         text = {
           Text(
-            "This replaces your Android Keystore ECDSA signing key and clears your active business session. You must copy the new keyId and public key to your server before signing in again.",
+            "此操作会替换 Android Keystore 中的 ECDSA 签名密钥，并清除当前业务会话。再次登录前，请将新的 keyId 和公钥复制到服务器。",
             fontFamily = SignalKit.sans,
             fontSize = 13.5.sp,
             lineHeight = 19.sp,
@@ -630,7 +598,7 @@ fun SettingsScreen(
                 contentColor = SignalKit.onPaper,
               ),
           ) {
-            Text("REGENERATE", fontFamily = SignalKit.sans, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text("重新生成", fontFamily = SignalKit.sans, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
           }
         },
         dismissButton = {
@@ -638,7 +606,7 @@ fun SettingsScreen(
             onClick = { confirmRegenerateKey = false },
             colors = ButtonDefaults.textButtonColors(contentColor = SignalKit.muted),
           ) {
-            Text("CANCEL", fontFamily = SignalKit.sans, fontSize = 12.sp)
+            Text("取消", fontFamily = SignalKit.sans, fontSize = 12.sp)
           }
         },
       )
@@ -647,7 +615,7 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun Section(title: String) {
+internal fun Section(title: String) {
   Text(
     title,
     color = SignalKit.accent.copy(alpha = 0.7f),
@@ -659,7 +627,7 @@ private fun Section(title: String) {
 }
 
 @Composable
-private fun Field(
+internal fun Field(
   label: String,
   value: String,
   onChange: (String) -> Unit,
@@ -685,7 +653,7 @@ private fun Field(
 }
 
 @Composable
-private fun fieldColors() =
+internal fun fieldColors() =
   OutlinedTextFieldDefaults.colors(
     focusedTextColor = SignalKit.paper,
     unfocusedTextColor = SignalKit.mutedStrong,
@@ -699,7 +667,7 @@ private fun fieldColors() =
   )
 
 @Composable
-private fun ToggleRow(
+internal fun ToggleRow(
   title: String,
   subtitle: String,
   checked: Boolean,
@@ -734,7 +702,7 @@ private fun ToggleRow(
 }
 
 @Composable
-private fun AuthChip(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+internal fun AuthChip(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
   Box(
     modifier =
       modifier
@@ -764,7 +732,7 @@ private fun AuthChip(label: String, selected: Boolean, modifier: Modifier = Modi
 }
 
 @Composable
-private fun StepperRow(
+internal fun StepperRow(
   title: String,
   subtitle: String,
   value: Int,
@@ -780,7 +748,7 @@ private fun StepperRow(
       Text(title, color = SignalKit.body, fontFamily = SignalKit.sans, fontSize = 14.sp)
       Text(subtitle, color = SignalKit.muted, fontFamily = SignalKit.sans, fontSize = 11.sp)
     }
-    StepperButton("−", "Decrease $title") { onChange((value - step).coerceIn(range.first, range.last)) }
+    StepperButton("−", "减少$title") { onChange((value - step).coerceIn(range.first, range.last)) }
     Text(
       value.toString(),
       color = SignalKit.accent,
@@ -789,7 +757,7 @@ private fun StepperRow(
       modifier = Modifier.width(46.dp),
       textAlign = androidx.compose.ui.text.style.TextAlign.Center,
     )
-    StepperButton("+", "Increase $title") { onChange((value + step).coerceIn(range.first, range.last)) }
+    StepperButton("+", "增加$title") { onChange((value + step).coerceIn(range.first, range.last)) }
   }
 }
 
@@ -830,7 +798,7 @@ private fun StepperButton(label: String, description: String, onClickAction: () 
   }
 }
 
-private fun curvePreview(config: TunnelConfig): String {
+internal fun curvePreview(config: TunnelConfig): String {
   val points = (1..4).map { attempt ->
     val raw = config.baseDelayMs * (1L shl (attempt - 1))
     val ms = raw.coerceAtMost(config.maxDelayMs)
@@ -840,7 +808,7 @@ private fun curvePreview(config: TunnelConfig): String {
 }
 
 @Composable
-private fun KeepAliveRow(
+internal fun KeepAliveRow(
   title: String,
   subtitle: String,
   action: String,
@@ -886,7 +854,7 @@ private fun KeepAliveRow(
   }
 }
 
-private fun openNotificationSettings(context: Context) {
+internal fun openNotificationSettings(context: Context) {
   val intent =
     Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
       .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
@@ -894,7 +862,7 @@ private fun openNotificationSettings(context: Context) {
   runCatching { context.startActivity(intent) }.onFailure { openAppSettings(context) }
 }
 
-private fun requestIgnoreBatteryOptimizations(context: Context) {
+internal fun requestIgnoreBatteryOptimizations(context: Context) {
   val power = context.getSystemService(PowerManager::class.java)
   if (power?.isIgnoringBatteryOptimizations(context.packageName) == true) {
     openAppSettings(context)

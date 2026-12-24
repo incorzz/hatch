@@ -60,7 +60,6 @@ object PrototypeSeed {
     Phase.CONNECTED,
     Phase.DEGRADED,
     Phase.RETRYING,
-    Phase.NEEDS_AUTH,
     Phase.ERROR,
   )
 
@@ -74,23 +73,21 @@ object PrototypeSeed {
     val live = phase == Phase.CONNECTED || phase == Phase.DEGRADED
     val quality =
       when (phase) {
-        Phase.IDLE, Phase.CHECKING, Phase.CONNECTING, Phase.NEEDS_AUTH, Phase.AUTHENTICATING, Phase.WAITING_FOR_NETWORK -> Quality.UNKNOWN
+        Phase.IDLE, Phase.CHECKING, Phase.CONNECTING, Phase.WAITING_FOR_NETWORK -> Quality.UNKNOWN
         Phase.ERROR -> Quality.POOR
         Phase.DEGRADED -> overrides.quality ?: Quality.POOR
         else -> overrides.quality ?: Quality.GOOD
       }
     val rtt = if (quality == Quality.POOR) 380L else if (quality == Quality.FAIR) 190L else 34L
     val logs = buildList {
-      add(log("Resolving ${config.host} · Cloudflare edge"))
-      if (phase != Phase.IDLE) add(log("Access session reused · expires in 23h"))
+      add(log("Resolving ${config.host}"))
       if (phase == Phase.CONNECTING || live) {
-        add(log("WebSocket upgraded · wss://${config.host}"))
+        add(log("Direct TCP connection to ${config.endpointLabel}"))
         add(log("SSH handshake · curve25519-sha256"))
         add(log("Forwarding 127.0.0.1:${config.localPort} → ${config.remoteHost}:${config.remotePort}"))
       }
       if (live) add(log("Keepalive · RTT $rtt ms · link ${quality.name.lowercase()}"))
       if (phase == Phase.RETRYING) add(log("Link lost · backoff attempt ${overrides.attempt.coerceAtLeast(2)}/6"))
-      if (phase == Phase.NEEDS_AUTH) add(log("Access needs a sign-in · opening browser flow"))
       if (phase == Phase.ERROR) add(log("SSH key rejected · waiting for user"))
     }
     return TunnelState(
@@ -99,18 +96,12 @@ object PrototypeSeed {
       maxAttempts = config.maxRetries,
       retryDelayMs = if (phase == Phase.RETRYING) 8_000 else null,
       retryRemainingMs = if (phase == Phase.RETRYING) 6_400 else null,
-      authUrl =
-        if (phase == Phase.NEEDS_AUTH) {
-          "https://${config.host}/"
-        } else {
-          null
-        },
       error =
         if (phase == Phase.ERROR) {
           TunnelError(
             kind = ErrorKind.SSH_AUTH,
-            title = "SSH key rejected",
-            detail = "The server refused the private key. Paste a valid key in Settings, or switch to password auth.",
+            title = "SSH 密钥被拒绝",
+            detail = "服务器拒绝了此密钥。请在设置中粘贴有效的私钥，或改用密码认证。",
             retryable = false,
           )
         } else {

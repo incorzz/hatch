@@ -43,7 +43,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.ArrowOutward
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.MailOutline
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
@@ -142,15 +141,6 @@ fun AuroraVariant(
       if (state.tunnel.isLive) {
         Spacer(Modifier.height(16.dp))
         OpenHarness(accent = accent, port = state.config.localPort, onClick = actions::openLocalUrl)
-      }
-
-      if (phase in setOf(Phase.NEEDS_AUTH, Phase.AUTHENTICATING)) {
-        Spacer(Modifier.height(20.dp))
-        AuthCard(
-          authenticating = phase == Phase.AUTHENTICATING,
-          accent = accent,
-          onContinue = actions::reauthenticate,
-        )
       }
 
       when (phase) {
@@ -269,7 +259,7 @@ private fun StatusCapsule(state: HatchUiState, accent: Color) {
     ) {
       Box(Modifier.size(6.dp).background(accent, CircleShape))
       Text(
-        if (state.config.useCloudflareAccess) "CLOUDFLARE ACCESS" else "DIRECT SSH",
+        "DIRECT SSH",
         color = Color.White.copy(alpha = 0.72f),
         fontFamily = JetBrainsMono,
         fontSize = 9.sp,
@@ -312,7 +302,7 @@ private fun HatchDial(
   onToggle: () -> Unit,
 ) {
   val phase = state.phase
-  val busy = phase in setOf(Phase.CHECKING, Phase.AUTHENTICATING, Phase.CONNECTING, Phase.STOPPING)
+  val busy = phase in setOf(Phase.CHECKING, Phase.CONNECTING, Phase.STOPPING)
   val infinite = rememberInfiniteTransition(label = "dial")
   val spin by
     infinite.animateFloat(
@@ -340,7 +330,7 @@ private fun HatchDial(
 
   val sweep =
     when (phase) {
-      Phase.CHECKING, Phase.AUTHENTICATING, Phase.CONNECTING, Phase.STOPPING -> 96f
+      Phase.CHECKING, Phase.CONNECTING, Phase.STOPPING -> 96f
       Phase.RETRYING -> 360f * retryProgress
       Phase.CONNECTED, Phase.DEGRADED -> 360f
       else -> 0f
@@ -359,9 +349,7 @@ private fun HatchDial(
     when (phase) {
       Phase.IDLE -> "TAP TO OPEN"
       Phase.CHECKING -> "CHECKING"
-      Phase.NEEDS_AUTH -> "SIGN IN"
       Phase.NEEDS_HOST_KEY -> "VERIFY HOST"
-      Phase.AUTHENTICATING -> "VERIFYING"
       Phase.CONNECTING -> "CONNECTING"
       Phase.CONNECTED, Phase.DEGRADED -> "TAP TO CLOSE"
       Phase.RETRYING -> "RETRY IN ${Fmt.countdown(state.retryRemainingMs).uppercase()}"
@@ -484,7 +472,6 @@ private fun HatchDial(
               when (phase) {
                 Phase.CONNECTED, Phase.DEGRADED -> "Disconnect the tunnel"
                 Phase.RETRYING, Phase.ERROR -> "Retry the tunnel"
-                Phase.NEEDS_AUTH -> "Sign in to Cloudflare Access"
                 else -> "Open the SSH tunnel"
               }
           },
@@ -607,10 +594,8 @@ private fun Headline(state: HatchUiState, accent: Color) {
   val headline =
     when (tunnel.phase) {
       Phase.IDLE -> "Ready when you are"
-      Phase.CHECKING -> "Reaching the edge"
-      Phase.NEEDS_AUTH -> "Prove it's you"
+      Phase.CHECKING -> "Checking the host"
       Phase.NEEDS_HOST_KEY -> "A stranger at the door"
-      Phase.AUTHENTICATING -> "Session accepted"
       Phase.CONNECTING -> "Opening the hatch"
       Phase.CONNECTED -> "The tunnel is live"
       Phase.DEGRADED -> "The link is thin"
@@ -622,11 +607,9 @@ private fun Headline(state: HatchUiState, accent: Color) {
   val subline =
     when (tunnel.phase) {
       Phase.IDLE -> "A private listener on this phone, forwarded through ${state.config.host}. Nothing leaves 127.0.0.1."
-      Phase.CHECKING -> "Checking the Cloudflare edge and any cached Access session."
-      Phase.NEEDS_AUTH -> "Cloudflare Access is protecting this endpoint. A one-time code goes to your registered email."
+      Phase.CHECKING -> "Checking the SSH endpoint and network."
       Phase.NEEDS_HOST_KEY -> "This host is new. Compare its SHA-256 fingerprint before trusting it."
-      Phase.AUTHENTICATING -> "Handing the captured session to the SSH engine."
-      Phase.CONNECTING -> "SSH handshake over wss://, then 127.0.0.1:${state.config.localPort}."
+      Phase.CONNECTING -> "SSH handshake over TCP, then 127.0.0.1:${state.config.localPort}."
       Phase.CONNECTED -> "Forwarding 127.0.0.1:${state.config.localPort} → ${state.config.remoteHost}:${state.config.remotePort}. Open it in any browser."
       Phase.DEGRADED -> "Latency or loss detected. Keepalive tightened and retries are armed."
       Phase.RETRYING -> "Attempt ${tunnel.attempt.coerceAtLeast(1)} of ${tunnel.maxAttempts}. Exponential backoff with jitter."
@@ -891,18 +874,14 @@ private fun RelayCard(state: HatchUiState, accent: Color) {
           fontSize = 14.sp,
         )
         Text(
-          if (state.config.useCloudflareAccess) {
-            "Cloudflare Access · wss:// · 443"
-          } else {
-            "Direct TCP · port ${state.config.sshPort}"
-          },
+          "Direct TCP · port ${state.config.sshPort}",
           color = HatchPalette.Fog,
           fontFamily = Inter,
           fontSize = 10.sp,
         )
       }
       Text(
-        if (state.config.useCloudflareAccess) "CF" else "SSH",
+        "SSH",
         color = accent.copy(alpha = 0.85f),
         fontFamily = JetBrainsMono,
         fontSize = 8.sp,
@@ -951,72 +930,6 @@ private fun RelayCard(state: HatchUiState, accent: Color) {
         fontSize = 8.5.sp,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-      )
-    }
-  }
-}
-
-@Composable
-private fun AuthCard(authenticating: Boolean, accent: Color, onContinue: () -> Unit) {
-  GlassCard(borderColor = accent.copy(alpha = 0.30f)) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      Box(
-        modifier =
-          Modifier
-            .size(36.dp)
-            .background(accent.copy(alpha = 0.13f), RoundedCornerShape(12.dp)),
-        contentAlignment = Alignment.Center,
-      ) {
-        Icon(
-          Icons.Rounded.MailOutline,
-          contentDescription = null,
-          tint = accent,
-          modifier = Modifier.size(17.dp),
-        )
-      }
-      Spacer(Modifier.width(12.dp))
-      Column {
-        Text(
-          if (authenticating) "Session accepted" else "Cloudflare Access",
-          color = Color(0xFFF1F5FA),
-          fontFamily = SpaceGrotesk,
-          fontWeight = FontWeight.W500,
-          fontSize = 17.sp,
-        )
-        Text(
-          if (authenticating) "Waiting for the SSH engine to pick it up." else "A one-time code is sent to your registered email.",
-          color = HatchPalette.Fog,
-          fontFamily = Inter,
-          fontSize = 11.sp,
-          lineHeight = 15.sp,
-        )
-      }
-    }
-    if (!authenticating) {
-      Spacer(Modifier.height(14.dp))
-      Surface(
-        onClick = onContinue,
-        shape = RoundedCornerShape(14.dp),
-        color = accent,
-        modifier = Modifier.fillMaxWidth().height(46.dp),
-      ) {
-        Box(contentAlignment = Alignment.Center) {
-          Text(
-            "Continue in browser",
-            color = HatchPalette.Ink,
-            fontFamily = Inter,
-            fontWeight = FontWeight.W600,
-            fontSize = 13.sp,
-          )
-        }
-      }
-      Spacer(Modifier.height(8.dp))
-      Text(
-        "Hatch reads the CF_Authorization cookie after sign-in. The token never leaves the app.",
-        color = HatchPalette.Fog.copy(alpha = 0.75f),
-        fontFamily = Inter,
-        fontSize = 9.5.sp,
-        lineHeight = 13.sp,
       )
     }
   }
@@ -1181,7 +1094,7 @@ private fun accentFor(phase: Phase): Color =
   when (phase) {
     Phase.IDLE -> HatchPalette.Mint
     Phase.CHECKING -> HatchPalette.Sky
-    Phase.NEEDS_AUTH, Phase.NEEDS_HOST_KEY, Phase.AUTHENTICATING -> HatchPalette.Amber
+    Phase.NEEDS_HOST_KEY -> HatchPalette.Amber
     Phase.CONNECTING, Phase.STOPPING -> HatchPalette.Sky
     Phase.CONNECTED -> HatchPalette.Mint
     Phase.DEGRADED, Phase.RETRYING, Phase.WAITING_FOR_NETWORK -> HatchPalette.Amber

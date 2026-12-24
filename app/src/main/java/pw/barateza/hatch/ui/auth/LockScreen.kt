@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -47,8 +48,8 @@ import pw.barateza.hatch.ui.identity.SignalKit
  * Fullscreen opaque lock & biometric verification gate displayed whenever the business session is
  * locked, authenticating, waiting for tunnel setup, or missing a valid Keystore signing key.
  *
- * Covers any business content before authentication completes and never auto-loops BiometricPrompt
- * after a user cancellation or server rejection.
+ * When [lockedToSingleProfile] is true (entered via a desktop shortcut), workspace switching and
+ * Settings navigation are strictly disabled so the user cannot leave this profile.
  */
 @Composable
 fun LockScreen(
@@ -56,9 +57,13 @@ fun LockScreen(
   tunnel: TunnelState,
   auth: BusinessAuthState,
   onUnlock: () -> Unit,
-  onOpenSettings: () -> Unit,
+  onOpenSettings: (() -> Unit)?,
   onDisconnect: () -> Unit,
   modifier: Modifier = Modifier,
+  profileName: String? = null,
+  lockedToSingleProfile: Boolean = false,
+  onOpenSwitcher: (() -> Unit)? = null,
+  onCloseShortcut: (() -> Unit)? = null,
 ) {
   val busy =
     auth.phase == AuthPhase.WAITING_FOR_TUNNEL ||
@@ -71,13 +76,14 @@ fun LockScreen(
 
   val title =
     when (auth.phase) {
-      AuthPhase.WAITING_FOR_TUNNEL -> "Connecting tunnel"
-      AuthPhase.AUTHENTICATING -> "Signing in"
-      AuthPhase.AWAITING_BIOMETRIC -> "Verify identity"
-      AuthPhase.NEEDS_KEY_SETUP -> "Device key required"
-      AuthPhase.KEY_INVALIDATED -> "Key invalidated"
-      AuthPhase.BIOMETRIC_UNAVAILABLE -> "Biometrics unavailable"
-      else -> "Locked"
+      AuthPhase.WAITING_FOR_TUNNEL -> "正在建立隧道"
+      AuthPhase.AUTHENTICATING -> "正在登录"
+      AuthPhase.AWAITING_BIOMETRIC -> "验证身份"
+      AuthPhase.NEEDS_KEY_SETUP -> "需要设备密钥"
+      AuthPhase.KEY_INVALIDATED -> "密钥已失效"
+      AuthPhase.BIOMETRIC_UNAVAILABLE -> "生物识别不可用"
+      AuthPhase.IDLE -> "未连接"
+      else -> "已锁定"
     }
 
   val subtitle =
@@ -85,20 +91,29 @@ fun LockScreen(
       ?: when (auth.phase) {
         AuthPhase.WAITING_FOR_TUNNEL ->
           when (tunnel.phase) {
-            Phase.WAITING_FOR_NETWORK -> "Device is offline. Waiting for connectivity…"
-            Phase.RETRYING -> "Retrying SSH tunnel (attempt ${tunnel.attempt})…"
-            Phase.ERROR -> tunnel.error?.detail ?: "SSH tunnel failed. Retry or check Settings."
-            else -> "Establishing SSH tunnel before requesting a login challenge…"
+            Phase.WAITING_FOR_NETWORK -> "设备已离线，正在等待网络恢复…"
+            Phase.RETRYING -> "正在重连 SSH 隧道（第 ${tunnel.attempt} 次尝试）…"
+            Phase.ERROR -> tunnel.error?.let { "${it.title}\n${it.detail}" } ?: "SSH 隧道连接失败。请重试或检查设置。"
+            else -> "正在建立 SSH 隧道，连接后将请求登录质询…"
           }
-        AuthPhase.AUTHENTICATING -> "Verifying signed challenge with the business service…"
-        AuthPhase.AWAITING_BIOMETRIC -> "Confirm with your fingerprint or strong face unlock to sign the login challenge."
+        AuthPhase.AUTHENTICATING -> "业务服务器正在验证登录质询的签名…"
+        AuthPhase.AWAITING_BIOMETRIC -> "请验证指纹或使用高安全级别的人脸解锁，为登录质询签名。"
         AuthPhase.NEEDS_KEY_SETUP ->
-          "Generate an Android Keystore ECDSA P-256 key in Settings and register its public key on your server."
+          if (lockedToSingleProfile) {
+            "尚未生成设备签名密钥。请打开 Hatch 主应用，在「全局安全与密钥」中生成密钥并将公钥注册到服务器。"
+          } else {
+            "请在「全局安全与密钥」中通过 Android Keystore 生成 ECDSA P-256 密钥，并将公钥注册到服务器。"
+          }
         AuthPhase.KEY_INVALIDATED ->
-          "Biometric enrollment changed on this device. Regenerate your key in Settings and update your server."
+          if (lockedToSingleProfile) {
+            "此设备的生物识别信息已变更。请打开 Hatch 主应用重新生成设备密钥并更新服务器配置。"
+          } else {
+            "此设备的生物识别信息已变更。请在「全局安全与密钥」中重新生成密钥，并更新服务器配置。"
+          }
         AuthPhase.BIOMETRIC_UNAVAILABLE ->
-          "Strong biometric hardware or enrollment is required to sign login challenges."
-        else -> "Authenticate with biometrics to open your workspace."
+          "签署登录质询需要设备支持强生物识别，并已录入指纹或人脸。"
+        AuthPhase.IDLE -> "隧道已断开。点按下方按钮重新连接并验证身份。"
+        else -> "请通过生物识别验证以打开工作区。"
       }
 
   val icon =
@@ -107,6 +122,9 @@ fun LockScreen(
       AuthPhase.AWAITING_BIOMETRIC, AuthPhase.AUTHENTICATING -> Icons.Rounded.Fingerprint
       else -> Icons.Rounded.Lock
     }
+
+  val headerLabel = profileName?.takeIf { it.isNotBlank() } ?: "HATCH"
+  val canSwitch = !lockedToSingleProfile && onOpenSwitcher != null
 
   Column(
     modifier =
@@ -122,26 +140,61 @@ fun LockScreen(
       horizontalArrangement = Arrangement.SpaceBetween,
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      Text(
-        text = "HATCH",
-        color = SignalKit.paper,
-        fontFamily = SignalKit.sans,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 16.sp,
-        letterSpacing = 1.2.sp,
-      )
+      Row(
+        modifier =
+          Modifier
+            .weight(1f, fill = false)
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .then(
+              if (canSwitch) {
+                Modifier.clickable(
+                  role = Role.Button,
+                  onClickLabel = "切换工作区",
+                  onClick = onOpenSwitcher,
+                )
+              } else {
+                Modifier
+              },
+            )
+            .padding(end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = headerLabel,
+          color = SignalKit.paper,
+          fontFamily = SignalKit.sans,
+          fontWeight = FontWeight.SemiBold,
+          fontSize = 16.sp,
+          letterSpacing = 0.8.sp,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        if (canSwitch) {
+          Spacer(Modifier.width(4.dp))
+          Icon(
+            Icons.Rounded.KeyboardArrowDown,
+            contentDescription = null,
+            tint = SignalKit.muted,
+            modifier = Modifier.size(18.dp),
+          )
+        }
+      }
+      Spacer(Modifier.width(12.dp))
       Text(
         text =
           when {
-            tunnel.isLive -> "TUNNEL LIVE"
-            tunnel.phase == Phase.WAITING_FOR_NETWORK -> "OFFLINE"
-            tunnel.phase == Phase.ERROR -> "TUNNEL ERROR"
-            else -> "CONNECTING"
+            tunnel.isLive -> "隧道已连接"
+            tunnel.phase == Phase.IDLE -> "未连接"
+            tunnel.phase == Phase.WAITING_FOR_NETWORK -> "已离线"
+            tunnel.phase == Phase.ERROR -> "隧道异常"
+            else -> "连接中"
           },
         color =
           when {
             tunnel.isLive -> SignalKit.accent
             tunnel.phase == Phase.ERROR -> SignalKit.fault
+            tunnel.phase == Phase.IDLE -> SignalKit.muted
             else -> SignalKit.amber
           },
         fontFamily = SignalKit.sans,
@@ -150,9 +203,9 @@ fun LockScreen(
       )
     }
 
-    Spacer(Modifier.height(14.dp))
+    Spacer(Modifier.height(10.dp))
     Text(
-      text = config.endpointLabel,
+      text = "${config.endpointLabel} · :${config.localPort}",
       color = SignalKit.muted,
       fontFamily = SignalKit.sans,
       fontSize = 13.sp,
@@ -208,7 +261,7 @@ fun LockScreen(
     auth.keyInfo?.let { keyInfo ->
       Spacer(Modifier.height(16.dp))
       Text(
-        text = "KEY ID · ${keyInfo.keyId}",
+        text = "keyId · ${keyInfo.keyId}",
         style = SignalKit.figures,
         color = SignalKit.muted,
         fontSize = 11.sp,
@@ -219,23 +272,44 @@ fun LockScreen(
     Spacer(Modifier.weight(1f))
 
     if (needsSettings) {
-      Button(
-        onClick = onOpenSettings,
-        modifier = Modifier.fillMaxWidth().height(54.dp),
-        shape = RoundedCornerShape(14.dp),
-        colors =
-          ButtonDefaults.buttonColors(
-            containerColor = SignalKit.paper,
-            contentColor = SignalKit.onPaper,
-          ),
-      ) {
-        Text(
-          "OPEN SETTINGS",
-          fontFamily = SignalKit.sans,
-          fontWeight = FontWeight.SemiBold,
-          fontSize = 13.sp,
-          letterSpacing = 0.8.sp,
-        )
+      if (!lockedToSingleProfile && onOpenSettings != null) {
+        Button(
+          onClick = onOpenSettings,
+          modifier = Modifier.fillMaxWidth().height(54.dp),
+          shape = RoundedCornerShape(14.dp),
+          colors =
+            ButtonDefaults.buttonColors(
+              containerColor = SignalKit.paper,
+              contentColor = SignalKit.onPaper,
+            ),
+        ) {
+          Text(
+            "打开安全设置",
+            fontFamily = SignalKit.sans,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 13.sp,
+            letterSpacing = 0.8.sp,
+          )
+        }
+      } else if (onCloseShortcut != null) {
+        Button(
+          onClick = onCloseShortcut,
+          modifier = Modifier.fillMaxWidth().height(54.dp),
+          shape = RoundedCornerShape(14.dp),
+          colors =
+            ButtonDefaults.buttonColors(
+              containerColor = SignalKit.paper,
+              contentColor = SignalKit.onPaper,
+            ),
+        ) {
+          Text(
+            "关闭",
+            fontFamily = SignalKit.sans,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 13.sp,
+            letterSpacing = 0.8.sp,
+          )
+        }
       }
     } else {
       Button(
@@ -254,9 +328,9 @@ fun LockScreen(
         Text(
           text =
             when {
-              busy -> "AUTHENTICATING…"
-              tunnel.phase == Phase.ERROR -> "RETRY CONNECTION"
-              else -> "UNLOCK WITH BIOMETRICS"
+              busy -> "正在验证…"
+              tunnel.phase == Phase.ERROR || tunnel.phase == Phase.IDLE -> "重新连接"
+              else -> "使用生物识别解锁"
             },
           fontFamily = SignalKit.sans,
           fontWeight = FontWeight.SemiBold,
@@ -271,18 +345,29 @@ fun LockScreen(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      SecondaryLockAction(
-        label = "SETTINGS",
-        color = SignalKit.body,
-        onClick = onOpenSettings,
-        modifier = Modifier.weight(1f),
-      )
-      SecondaryLockAction(
-        label = "DISCONNECT",
-        color = SignalKit.amber,
-        onClick = onDisconnect,
-        modifier = Modifier.weight(1f),
-      )
+      if (!lockedToSingleProfile && onOpenSettings != null) {
+        SecondaryLockAction(
+          label = "设置",
+          color = SignalKit.body,
+          onClick = onOpenSettings,
+          modifier = Modifier.weight(1f),
+        )
+      }
+      if (tunnel.isLive || tunnel.isBusy) {
+        SecondaryLockAction(
+          label = "断开连接",
+          color = SignalKit.amber,
+          onClick = onDisconnect,
+          modifier = Modifier.weight(1f),
+        )
+      } else if (lockedToSingleProfile && onCloseShortcut != null) {
+        SecondaryLockAction(
+          label = "退回桌面",
+          color = SignalKit.body,
+          onClick = onCloseShortcut,
+          modifier = Modifier.weight(1f),
+        )
+      }
     }
     Spacer(Modifier.height(6.dp))
   }

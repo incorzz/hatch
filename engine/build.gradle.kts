@@ -20,7 +20,6 @@ android {
 dependencies {
   implementation(libs.androidx.core.ktx)
   implementation(libs.okhttp)
-  implementation(libs.okhttp.logging)
   implementation(libs.jsch)
   implementation(libs.kotlinx.coroutines.android)
 

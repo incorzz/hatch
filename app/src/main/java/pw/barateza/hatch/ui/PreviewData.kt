@@ -19,7 +19,6 @@ object Sample {
     TunnelConfig(
       host = "ssh.example.com",
       sshUser = "user",
-      useCloudflareAccess = true,
       localPort = 3080,
       remoteHost = "127.0.0.1",
       remotePort = 3080,
@@ -32,9 +31,8 @@ object Sample {
 
   val logs =
     listOf(
-      LogLine(1L, LogLevel.INFO, "Endpoint reachable · Cloudflare edge GRU"),
-      LogLine(2L, LogLevel.INFO, "Access token accepted · expires in 23h"),
-      LogLine(3L, LogLevel.INFO, "WebSocket upgraded · wss://ssh.example.com"),
+      LogLine(1L, LogLevel.INFO, "SSH host resolved"),
+      LogLine(2L, LogLevel.INFO, "Direct TCP connection established"),
       LogLine(4L, LogLevel.INFO, "SSH handshake · chacha20-poly1305"),
       LogLine(5L, LogLevel.INFO, "127.0.0.1:3080 → 127.0.0.1:3080"),
       LogLine(6L, LogLevel.INFO, "Tunnel healthy · RTT 31 ms"),
@@ -49,14 +47,13 @@ object Sample {
     val live = phase == Phase.CONNECTED || phase == Phase.DEGRADED
     val effectiveQuality =
       when (phase) {
-        Phase.IDLE, Phase.CHECKING, Phase.CONNECTING, Phase.NEEDS_AUTH, Phase.AUTHENTICATING, Phase.WAITING_FOR_NETWORK -> Quality.UNKNOWN
+        Phase.IDLE, Phase.CHECKING, Phase.CONNECTING, Phase.WAITING_FOR_NETWORK -> Quality.UNKNOWN
         Phase.ERROR -> Quality.POOR
         else -> quality
       }
     val effectiveLogs =
       when (phase) {
         Phase.IDLE -> listOf(LogLine(1_766_000_000_000L, LogLevel.INFO, "Idle · one tap opens a local-only listener"))
-        Phase.NEEDS_AUTH -> listOf(LogLine(1_766_000_000_000L, LogLevel.INFO, "Access session required · open the browser sign-in"))
         Phase.ERROR -> listOf(LogLine(1_766_000_000_000L, LogLevel.ERROR, "SSH key rejected · retries paused until fixed"))
         else -> logs
       }
@@ -66,13 +63,12 @@ object Sample {
       maxAttempts = 6,
       retryDelayMs = if (phase == Phase.RETRYING) 8_000 else null,
       retryRemainingMs = if (phase == Phase.RETRYING) 6_400 else null,
-      authUrl = if (phase == Phase.NEEDS_AUTH) "https://ssh.example.com/" else null,
       error =
         if (withError || phase == Phase.ERROR) {
           TunnelError(
             kind = ErrorKind.SSH_AUTH,
-            title = "SSH key rejected",
-            detail = "The server refused the private key. Paste a valid key in Settings, or switch to password auth.",
+            title = "SSH 密钥被拒绝",
+            detail = "服务器拒绝了此密钥。请在设置中粘贴有效的私钥，或改用密码认证。",
             retryable = false,
           )
         } else {

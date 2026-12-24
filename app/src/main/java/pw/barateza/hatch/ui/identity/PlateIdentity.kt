@@ -182,7 +182,7 @@ private fun ColumnScope.SheetContent(
 ) {
   val tunnel = state.tunnel
   val phase = tunnel.phase
-  val notice = phase == Phase.NEEDS_AUTH || phase == Phase.ERROR
+  val notice = phase == Phase.ERROR
 
   Header()
   SheetHairline()
@@ -204,7 +204,7 @@ private fun ColumnScope.SheetContent(
     TitleBlock(state, actions, uptime, tunnel.isLive, roomy = true)
   } else {
     Spacer(Modifier.height(18.dp))
-    // The body: the drawn section, or the annotation block that replaces it in auth and fault.
+    // The body: the drawn section, or the annotation block that replaces it on failure.
     Box(Modifier.fillMaxWidth().weight(1f)) {
       if (notice) NoticeField(state) else DrawingField(state, uptime)
       Column(modifier = Modifier.align(Alignment.TopEnd), horizontalAlignment = Alignment.End) {
@@ -326,9 +326,7 @@ private fun stampWord(phase: Phase): String =
   when (phase) {
     Phase.IDLE -> "CLOSED"
     Phase.CHECKING -> "CHECK"
-    Phase.NEEDS_AUTH -> "HOLD"
     Phase.NEEDS_HOST_KEY -> "HOLD"
-    Phase.AUTHENTICATING -> "CHECK"
     Phase.CONNECTING -> "OPENING"
     Phase.CONNECTED -> "OPEN"
     Phase.DEGRADED -> "OPEN"
@@ -513,16 +511,11 @@ private class NoticeCopy(val title: String, val detail: String, val note: String
 
 private fun noticeCopy(state: HatchUiState): NoticeCopy {
   val error = state.tunnel.error
-  val auth = state.tunnel.phase == Phase.NEEDS_AUTH
   return NoticeCopy(
-    title = if (auth) "Authorization required" else error?.title ?: "The tunnel did not open",
+    title = error?.title ?: "The tunnel did not open",
     detail =
-      if (auth) {
-        "Cloudflare Access will ask for a one-time email code. Finish the sign-in in the browser, then return to Hatch."
-      } else {
-        error?.detail ?: "The forward stopped before it opened. Retry, or check the host and port in Settings."
-      },
-    note = if (auth) "CLOUDFLARE ACCESS" else error?.kind?.name?.replace('_', ' '),
+      error?.detail ?: "The forward stopped before it opened. Retry, or check the host and port in Settings.",
+    note = error?.kind?.name?.replace('_', ' '),
   )
 }
 
@@ -656,7 +649,6 @@ private fun controlSpec(state: HatchUiState, actions: TunnelActions): ControlSpe
   val tunnel = state.tunnel
   return when (tunnel.phase) {
     Phase.CONNECTED, Phase.DEGRADED -> ControlSpec("CLOSE", "Close the tunnel", actions::toggleTunnel)
-    Phase.NEEDS_AUTH -> ControlSpec("SIGN IN", "Sign in to Cloudflare Access", actions::reauthenticate)
     Phase.ERROR ->
       if (tunnel.error?.retryable == false) {
         ControlSpec("SETTINGS", "Open settings", actions::openSettings)
@@ -664,7 +656,7 @@ private fun controlSpec(state: HatchUiState, actions: TunnelActions): ControlSpe
         ControlSpec("RETRY", "Retry the tunnel", actions::retryNow)
       }
     Phase.RETRYING -> ControlSpec("STOP", "Stop retrying", actions::toggleTunnel)
-    Phase.CHECKING, Phase.AUTHENTICATING, Phase.CONNECTING, Phase.WAITING_FOR_NETWORK ->
+    Phase.CHECKING, Phase.CONNECTING, Phase.WAITING_FOR_NETWORK ->
       ControlSpec("STOP", "Stop the tunnel", actions::toggleTunnel)
     Phase.STOPPING -> ControlSpec("CLOSING", "Closing the tunnel", actions::toggleTunnel)
     Phase.NEEDS_HOST_KEY -> ControlSpec("HOLD", "Waiting for the host key", actions::toggleTunnel)
@@ -921,7 +913,6 @@ private fun remoteAddress(config: TunnelConfig): String = "${config.remoteHost}:
 
 private fun accessLine(config: TunnelConfig): String =
   when {
-    config.useCloudflareAccess -> "CLOUDFLARE ACCESS · EMAIL CODE"
     config.authMode == SshAuthMode.PASSWORD -> "DIRECT SSH · PASSWORD"
     else -> "DIRECT SSH · KEY"
   }

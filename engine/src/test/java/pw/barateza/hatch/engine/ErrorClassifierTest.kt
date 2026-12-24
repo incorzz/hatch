@@ -91,32 +91,6 @@ class ErrorClassifierTest {
   }
 
   @Test
-  fun tokenRejectionRoutesToNeedsAuth() {
-    for (status in listOf(302, 401, 403)) {
-      val classification = ErrorClassifier.classify(WebSocketUpgradeException(status))
-      assertEquals(ErrorKind.ACCESS_AUTH, classification.kind)
-      assertEquals(FailureAction.NEEDS_AUTH, classification.action)
-      assertTrue(classification.retryable)
-    }
-  }
-
-  @Test
-  fun websocketFailureWithoutStatusFallsThroughToCause() {
-    val dns = ErrorClassifier.classify(WebSocketUpgradeException(null, UnknownHostException("ssh.example.com")))
-    assertEquals(ErrorKind.DNS, dns.kind)
-
-    val network = ErrorClassifier.classify(WebSocketUpgradeException(null, IOException("boom")))
-    assertEquals(ErrorKind.NETWORK, network.kind)
-  }
-
-  @Test
-  fun httpServerErrorsAreRetryableNetworkAndClientErrorsAreProtocol() {
-    assertEquals(ErrorKind.NETWORK, ErrorClassifier.fromHttpStatus(503).kind)
-    assertTrue(ErrorClassifier.fromHttpStatus(503).retryable)
-    assertEquals(ErrorKind.PROTOCOL, ErrorClassifier.fromHttpStatus(404).kind)
-  }
-
-  @Test
   fun protocolFailuresAreRetryableProtocol() {
     val classification = ErrorClassifier.classify(JSchException("Algorithm negotiation fail"))
     assertEquals(ErrorKind.PROTOCOL, classification.kind)
@@ -142,8 +116,7 @@ class ErrorClassifierTest {
 
   @Test
   fun titlesAreStable() {
-    assertEquals("SSH authentication failed", FailureClassification.titleFor(ErrorKind.SSH_AUTH))
-    assertEquals("Local port already in use", FailureClassification.titleFor(ErrorKind.PORT_IN_USE))
-    assertEquals("Cloudflare Access login required", FailureClassification.titleFor(ErrorKind.ACCESS_AUTH))
+    assertEquals("SSH 认证失败", FailureClassification.titleFor(ErrorKind.SSH_AUTH))
+    assertEquals("本地端口已被占用", FailureClassification.titleFor(ErrorKind.PORT_IN_USE))
   }
 }
