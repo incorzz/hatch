@@ -2,9 +2,12 @@ package pw.barateza.hatch.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.pm.PackageManager
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.core.content.getSystemService
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -52,6 +55,7 @@ import pw.barateza.hatch.runtime.ConfigBackupCrypto
 import pw.barateza.hatch.runtime.HatchRuntime
 import pw.barateza.hatch.runtime.SettingsModalState
 import pw.barateza.hatch.runtime.TunnelController
+import pw.barateza.hatch.shortcut.ExternalLaunchRoute
 import pw.barateza.hatch.shortcut.PinShortcutOutcome
 import pw.barateza.hatch.theme.HatchPalette
 import pw.barateza.hatch.theme.HatchTheme
@@ -300,6 +304,23 @@ fun HatchRoot(
     }
   }
 
+  val copyAppLinkAction: (TunnelProfile) -> Unit = { profile ->
+    val targetUrl = ExternalLaunchRoute.buildExampleTargetUrl(profile)
+    if (targetUrl == null) {
+      Toast.makeText(context, "请先填写 SSH 主机或外部链接匹配地址", Toast.LENGTH_SHORT).show()
+    } else {
+      val link =
+        ExternalLaunchRoute.buildAppLinkUrl(
+          targetUrl = targetUrl,
+          includeFeishuExternalHint = true,
+        )
+      context
+        .getSystemService<ClipboardManager>()
+        ?.setPrimaryClip(ClipData.newPlainText("Hatch 外部唤起链接", link))
+      Toast.makeText(context, "已复制「${profile.displayName}」外部唤起链接", Toast.LENGTH_SHORT).show()
+    }
+  }
+
   HatchTheme(darkTheme = true) {
     Box(modifier = Modifier.fillMaxSize().background(HatchPalette.Ink)) {
       SignalIdentity(
@@ -465,6 +486,7 @@ fun HatchRoot(
               onForgetHostKey = controller::forgetHostKey,
               onSave = controller::saveProfile,
               onPinShortcut = if (modal.isNew) null else pinShortcutAction,
+              onCopyAppLink = if (modal.isNew) null else copyAppLinkAction,
               onClearWebData = if (modal.isNew) null else ({ controller.clearProfileWebData(modal.profile.id) }),
               onDelete = if (modal.isNew) null else ({ controller.deleteProfile(modal.profile.id) }),
               onOpenGlobalSecurity = controller::openGlobalSecuritySettings,

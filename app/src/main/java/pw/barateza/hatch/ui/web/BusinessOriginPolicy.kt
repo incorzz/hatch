@@ -34,6 +34,17 @@ data class BusinessOriginPolicy(
   val normalizedStartPath: String = BusinessStartPath.sanitize(startPath)
   val homeUrl: String = "$originUrl$normalizedStartPath"
 
+  /**
+   * Resolves an optional external relative path against this pinned loopback origin.
+   * Returns `null` when [rawTargetPath] is absent/blank or fails strict same-origin path validation.
+   */
+  fun resolveTargetUrlOrNull(rawTargetPath: String?): String? {
+    val trimmed = rawTargetPath?.trim() ?: return null
+    if (trimmed.isEmpty()) return null
+    val normalized = BusinessStartPath.normalizeOrNull(trimmed) ?: return null
+    return "$originUrl$normalized"
+  }
+
   fun isAllowedOrigin(requestScheme: String?, requestHost: String?, requestPort: Int): Boolean {
     if (requestScheme == null || requestHost == null) return false
     val normalizedScheme = requestScheme.lowercase(Locale.ROOT)

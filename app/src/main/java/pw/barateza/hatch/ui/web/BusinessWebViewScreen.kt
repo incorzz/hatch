@@ -86,6 +86,8 @@ fun BusinessWebViewScreen(
   modifier: Modifier = Modifier,
   lockedToSingleProfile: Boolean = false,
   activeCount: Int = 1,
+  targetPath: String? = null,
+  targetPathNonce: Long = 0L,
   onOpenSwitcher: (() -> Unit)? = null,
   onOpenSettings: (() -> Unit)? = null,
 ) {
@@ -100,6 +102,7 @@ fun BusinessWebViewScreen(
   var sawInterruption by remember(profileId, policy.originUrl, policy.homeUrl, sessionEpoch) { mutableStateOf(false) }
   var restoredBanner by remember(profileId, policy.originUrl, policy.homeUrl, sessionEpoch) { mutableStateOf(false) }
 
+  val initialNavigationUrl = remember(policy, targetPath) { policy.resolveTargetUrlOrNull(targetPath) ?: policy.homeUrl }
   val managed =
     remember(profileId, policy.originUrl, policy.homeUrl, sessionEpoch, recreateGeneration, reclaimGeneration) {
       webViewPool.acquireOrCreate(
@@ -110,6 +113,8 @@ fun BusinessWebViewScreen(
         sessionEpoch = sessionEpoch,
         onSessionExpired = { userLoggedOut -> latestOnSessionExpired(userLoggedOut) },
         forceRecreate = recreateGeneration > 0,
+        initialUrl = initialNavigationUrl,
+        initialNavigationNonce = if (targetPath != null) targetPathNonce else 0L,
       )
     }
 
@@ -117,6 +122,21 @@ fun BusinessWebViewScreen(
   val rendererCrashed by managed.rendererCrashed.collectAsStateWithLifecycle()
   val hostOwners by webViewPool.hostOwners.collectAsStateWithLifecycle()
   val ownsWebView = hostOwners[profileId] == hostToken
+
+  // Navigate an already-retained live WebView when a new external deep link targets a specific path.
+  LaunchedEffect(managed, policy, targetPath, targetPathNonce, ownsWebView, rendererCrashed) {
+    if (
+      ownsWebView &&
+        !rendererCrashed &&
+        targetPath != null &&
+        targetPathNonce > 0L &&
+        managed.lastHandledNavigationNonce != targetPathNonce
+    ) {
+      val resolvedUrl = policy.resolveTargetUrlOrNull(targetPath) ?: return@LaunchedEffect
+      managed.lastHandledNavigationNonce = targetPathNonce
+      managed.webView.loadUrl(resolvedUrl)
+    }
+  }
 
   DisposableEffect(profileId, hostToken, webViewPool) {
     onDispose {

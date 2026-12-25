@@ -6,6 +6,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import pw.barateza.hatch.auth.BusinessLockPolicy
 import pw.barateza.hatch.model.BusinessStartPath
+import pw.barateza.hatch.model.ExternalMatchUrl
 import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.SshAuthMode
 import pw.barateza.hatch.model.TunnelConfig
@@ -113,6 +114,7 @@ internal data class ProfileStorageRecord(
   val autoConnectOnColdStart: Boolean = true,
   val allowColdStartSessionResume: Boolean = true,
   val startPath: String = BusinessStartPath.DEFAULT,
+  val externalMatchUrl: String = "",
 ) {
   fun toBaseProfile(): TunnelProfile =
     TunnelProfile(
@@ -140,6 +142,7 @@ internal data class ProfileStorageRecord(
       autoConnectOnColdStart = autoConnectOnColdStart,
       allowColdStartSessionResume = allowColdStartSessionResume,
       startPath = BusinessStartPath.sanitize(startPath),
+      externalMatchUrl = ExternalMatchUrl.sanitize(externalMatchUrl),
     )
 
   companion object {
@@ -165,6 +168,7 @@ internal data class ProfileStorageRecord(
         autoConnectOnColdStart = profile.autoConnectOnColdStart,
         allowColdStartSessionResume = profile.allowColdStartSessionResume,
         startPath = BusinessStartPath.sanitize(profile.startPath),
+        externalMatchUrl = ExternalMatchUrl.sanitize(profile.externalMatchUrl),
       )
   }
 }
@@ -364,6 +368,7 @@ class ProfileRepository(
           config = profile.config.copy(demoMode = false),
           lockTimeoutSeconds = BusinessLockPolicy.normalizeLockTimeoutSeconds(profile.lockTimeoutSeconds),
           startPath = BusinessStartPath.sanitize(profile.startPath),
+          externalMatchUrl = ExternalMatchUrl.sanitize(profile.externalMatchUrl),
         )
       val existingIndex = doc.profiles.indexOfFirst { it.id == sanitized.id }
       val isNew = existingIndex < 0
@@ -452,6 +457,7 @@ class ProfileRepository(
             userDisconnected = true,
             lockTimeoutSeconds = BusinessLockPolicy.normalizeLockTimeoutSeconds(raw.lockTimeoutSeconds),
             startPath = BusinessStartPath.sanitize(raw.startPath),
+            externalMatchUrl = ExternalMatchUrl.sanitize(raw.externalMatchUrl),
           )
         }
 
@@ -496,6 +502,7 @@ class ProfileRepository(
             userDisconnected = true,
             lockTimeoutSeconds = BusinessLockPolicy.normalizeLockTimeoutSeconds(raw.lockTimeoutSeconds),
             startPath = BusinessStartPath.sanitize(raw.startPath),
+            externalMatchUrl = ExternalMatchUrl.sanitize(raw.externalMatchUrl),
           )
         }
 

@@ -82,6 +82,7 @@ class BusinessWebViewPool(
     internal val contextWrapper: MutableContextWrapper,
     val webView: WebView,
     internal var onSessionExpired: (userLoggedOut: Boolean) -> Unit,
+    internal var lastHandledNavigationNonce: Long = 0L,
   ) {
     private val _progress = MutableStateFlow(0)
     private val _rendererCrashed = MutableStateFlow(false)
@@ -111,6 +112,8 @@ class BusinessWebViewPool(
     sessionEpoch: Long,
     onSessionExpired: (userLoggedOut: Boolean) -> Unit,
     forceRecreate: Boolean = false,
+    initialUrl: String = policy.homeUrl,
+    initialNavigationNonce: Long = 0L,
   ): ManagedWebView {
     val existing = entries[profileId]
     if (
@@ -234,6 +237,8 @@ class BusinessWebViewPool(
           }
       }
 
+    val safeInitialUrl =
+      if (initialUrl.startsWith(policy.originUrl + "/")) initialUrl else policy.homeUrl
     managed =
       ManagedWebView(
         profileId = profileId,
@@ -244,10 +249,11 @@ class BusinessWebViewPool(
         contextWrapper = wrapper,
         webView = webView,
         onSessionExpired = onSessionExpired,
+        lastHandledNavigationNonce = initialNavigationNonce,
       )
     touch(profileId, managed)
     claimOwner(profileId, hostToken)
-    webView.loadUrl(policy.homeUrl)
+    webView.loadUrl(safeInitialUrl)
     evictIfNeeded()
     return managed
   }

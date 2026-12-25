@@ -42,6 +42,32 @@
             android:taskAffinity=""
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|fontScale" />
 
+        <activity
+            android:name=".DeepLinkActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@style/Theme.Hatch">
+            <!-- Verified Android App Links (HTTPS only; never mix custom schemes in autoVerify). -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="incorzz.github.io" />
+                <data android:path="/hatch" />
+                <data android:pathPrefix="/hatch/" />
+            </intent-filter>
+            <!-- Custom scheme fallback for GitHub Pages trampoline / browser handoff. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="hatch" />
+                <data android:host="open" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".service.TunnelService"
             android:exported="false"

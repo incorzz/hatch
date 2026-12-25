@@ -13,7 +13,9 @@ import androidx.core.graphics.createBitmap
 import androidx.core.graphics.drawable.IconCompat
 import androidx.core.graphics.toColorInt
 import androidx.core.net.toUri
+import java.util.concurrent.atomic.AtomicLong
 import pw.barateza.hatch.ShortcutWorkspaceActivity
+import pw.barateza.hatch.model.BusinessStartPath
 import pw.barateza.hatch.model.TunnelProfile
 
 /** Seam allowing [pw.barateza.hatch.runtime.TunnelController] to keep pinned shortcuts in sync. */
@@ -33,11 +35,26 @@ sealed interface PinShortcutOutcome {
   data class Failed(val reason: String) : PinShortcutOutcome
 }
 
-/** Pure intent URI codec for locked single-profile home-screen shortcuts. */
+sealed interface TargetPathParseResult {
+  data object Absent : TargetPathParseResult
+
+  data class Valid(val normalizedPath: String) : TargetPathParseResult
+
+  data object Invalid : TargetPathParseResult
+}
+
+/** Pure intent URI codec for locked single-profile home-screen shortcuts and deep-link handoffs. */
 object ShortcutRoute {
   const val ACTION_OPEN_SHORTCUT = "pw.barateza.hatch.action.OPEN_SHORTCUT"
   const val URI_SCHEME = "hatch"
   const val URI_HOST = "profile"
+
+  const val EXTRA_TARGET_PATH = "pw.barateza.hatch.extra.TARGET_PATH"
+  const val EXTRA_NAVIGATION_NONCE = "pw.barateza.hatch.extra.NAVIGATION_NONCE"
+
+  private val navigationNonceCounter = AtomicLong(1L)
+
+  fun nextNavigationNonce(): Long = navigationNonceCounter.getAndIncrement()
 
   fun shortcutId(profileId: String): String = "profile_${profileId.trim()}"
 
@@ -57,6 +74,44 @@ object ShortcutRoute {
     if (remainder.any(Char::isWhitespace)) return null
     return remainder
   }
+
+  /**
+   * Re-validates an optional relative business path extra passed to [ShortcutWorkspaceActivity].
+   * Fails closed on invalid/off-origin paths even if an external app crafted the intent directly.
+   */
+  fun parseTargetPath(rawTargetPath: String?): TargetPathParseResult {
+    if (rawTargetPath == null) return TargetPathParseResult.Absent
+    val trimmed = rawTargetPath.trim()
+    if (trimmed.isEmpty()) return TargetPathParseResult.Absent
+    val normalized = BusinessStartPath.normalizeOrNull(trimmed) ?: return TargetPathParseResult.Invalid
+    return TargetPathParseResult.Valid(normalized)
+  }
+
+  /**
+   * Builds a canonical document-task launch Intent for [ShortcutWorkspaceActivity] that matches
+   * the profile's pinned home-screen shortcut (`Intent.filterEquals` match) so repeated deep links
+   * for the same profile reuse a single Recents document task.
+   */
+  fun buildLockedLaunchIntent(
+    context: Context,
+    profileId: String,
+    targetPath: String? = null,
+    navigationNonce: Long = 0L,
+  ): Intent =
+    Intent(context, ShortcutWorkspaceActivity::class.java)
+      .setAction(ACTION_OPEN_SHORTCUT)
+      .setData(uriString(profileId).toUri())
+      .addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT)
+      .apply {
+        val normalized = targetPath?.let(BusinessStartPath::normalizeOrNull)
+        if (normalized != null) {
+          putExtra(EXTRA_TARGET_PATH, normalized)
+          putExtra(
+            EXTRA_NAVIGATION_NONCE,
+            if (navigationNonce > 0L) navigationNonce else nextNavigationNonce(),
+          )
+        }
+      }
 }
 
 /** Manages Android pinned home-screen shortcuts for Hatch profiles. */

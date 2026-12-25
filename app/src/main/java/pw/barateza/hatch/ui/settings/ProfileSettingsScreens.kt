@@ -59,6 +59,7 @@ import pw.barateza.hatch.auth.BusinessLockPolicy
 import pw.barateza.hatch.auth.DebugAuthTestDouble
 import pw.barateza.hatch.auth.DeviceAuthKeyInfo
 import pw.barateza.hatch.model.BusinessStartPath
+import pw.barateza.hatch.model.ExternalMatchUrl
 import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.SshAuthMode
 import pw.barateza.hatch.model.TunnelProfile
@@ -80,6 +81,7 @@ fun ProfileEditorScreen(
   onForgetHostKey: (HostEndpoint) -> Unit,
   onSave: (TunnelProfile) -> SaveProfileResult,
   onPinShortcut: ((TunnelProfile) -> Unit)? = null,
+  onCopyAppLink: ((TunnelProfile) -> Unit)? = null,
   onClearWebData: (() -> Unit)? = null,
   onDelete: (() -> Unit)? = null,
   onOpenGlobalSecurity: () -> Unit,
@@ -94,6 +96,7 @@ fun ProfileEditorScreen(
     mutableStateOf(profile.allowColdStartSessionResume)
   }
   var startPath by remember(profile.id, isNew) { mutableStateOf(profile.startPath) }
+  var externalMatchUrl by remember(profile.id, isNew) { mutableStateOf(profile.externalMatchUrl) }
   var showSecrets by remember { mutableStateOf(false) }
   var hostKeyRevision by remember { mutableIntStateOf(0) }
   var confirmClearWebData by remember { mutableStateOf(false) }
@@ -134,6 +137,8 @@ fun ProfileEditorScreen(
       '/' !in activeEndpoint.connectHost &&
       !HostEndpoint.hasUnexpectedPortSuffix(activeEndpoint.connectHost)
   val normalizedStartPath = remember(startPath) { BusinessStartPath.normalizeOrNull(startPath) }
+  val normalizedExternalMatchUrl =
+    remember(externalMatchUrl) { ExternalMatchUrl.normalizeOrNull(externalMatchUrl) }
   val valid =
     hostValid &&
       draft.sshUser.isNotBlank() &&
@@ -142,7 +147,8 @@ fun ProfileEditorScreen(
       portConflict == null &&
       parsePort(remotePort) != null &&
       remoteHost.isNotBlank() &&
-      normalizedStartPath != null
+      normalizedStartPath != null &&
+      normalizedExternalMatchUrl != null
 
   HatchTheme(darkTheme = true) {
     Surface(
@@ -296,6 +302,31 @@ fun ProfileEditorScreen(
         } else {
           Text(
             "解锁后默认打开 http://127.0.0.1:$localPort$normalizedStartPath，冷启动会话探活也会请求该路径。",
+            color = SignalKit.muted,
+            fontFamily = SignalKit.sans,
+            fontSize = 10.5.sp,
+            lineHeight = 15.sp,
+          )
+        }
+        Spacer(Modifier.height(10.dp))
+        Field(
+          label = "外部链接匹配地址（可选）",
+          value = externalMatchUrl,
+          onChange = { externalMatchUrl = it.trim() },
+          placeholder = "例如：app.example.com 或 https://corp.internal/app",
+        )
+        if (normalizedExternalMatchUrl == null) {
+          Text(
+            "匹配地址格式无效。支持域名、域名:端口或含路径前缀的 http/https 地址（不可含 ? 或 #）。",
+            color = SignalKit.fault,
+            fontFamily = SignalKit.sans,
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+          )
+          Spacer(Modifier.height(4.dp))
+        } else {
+          Text(
+            "供飞书等外部跳链按完整域名及路径自动匹配此配置（仅作本地路由，不会直连外域）。留空时默认按 SSH 主机及远程端口自动匹配。",
             color = SignalKit.muted,
             fontFamily = SignalKit.sans,
             fontSize = 10.5.sp,
@@ -583,6 +614,30 @@ fun ProfileEditorScreen(
             actionDescription = "为当前配置创建桌面快捷方式",
           )
         }
+        if (!isNew && onCopyAppLink != null) {
+          KeepAliveRow(
+            title = "复制外部唤起链接（HTTPS）",
+            subtitle = "复制带完整目标地址的 #url 跳链模板供飞书等应用唤起；Hatch 按域名与路径自动匹配此配置并保留完整相对路径。",
+            action = "复制",
+            onAction = {
+              val previewProfile =
+                profile.copy(
+                  name = name.trim(),
+                  config =
+                    draft.copy(
+                      sshPort = parsePort(sshPort) ?: draft.sshPort,
+                      localPort = parsedLocalPort ?: draft.localPort,
+                      remotePort = parsePort(remotePort) ?: draft.remotePort,
+                      remoteHost = remoteHost.trim(),
+                    ),
+                  startPath = normalizedStartPath ?: BusinessStartPath.DEFAULT,
+                  externalMatchUrl = normalizedExternalMatchUrl ?: "",
+                )
+              onCopyAppLink(previewProfile)
+            },
+            actionDescription = "复制当前配置的外部 HTTPS 唤起链接模板",
+          )
+        }
 
         if (!isNew && onDelete != null) {
           Spacer(Modifier.height(12.dp))
@@ -616,6 +671,7 @@ fun ProfileEditorScreen(
                 autoConnectOnColdStart = autoConnectOnColdStart,
                 allowColdStartSessionResume = allowColdStartSessionResume,
                 startPath = normalizedStartPath ?: BusinessStartPath.DEFAULT,
+                externalMatchUrl = normalizedExternalMatchUrl ?: "",
               )
             when (val res = onSave(updated)) {
               is SaveProfileResult.Saved -> onClose()

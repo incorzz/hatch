@@ -201,6 +201,7 @@ class ProfileRepositoryTest {
         autoConnectOnColdStart = true,
         allowColdStartSessionResume = true,
         startPath = "/dashboard",
+        externalMatchUrl = "HTTPS://Daily.Internal/app/",
       )
     val pProd =
       TunnelProfile(
@@ -211,6 +212,7 @@ class ProfileRepositoryTest {
         autoConnectOnColdStart = false,
         allowColdStartSessionResume = false,
         startPath = "ops/panel?env=prod",
+        externalMatchUrl = "prod.internal:8443",
       )
     val pClamped =
       TunnelProfile(
@@ -219,6 +221,7 @@ class ProfileRepositoryTest {
         config = TunnelConfig(host = "strict.example.com", sshUser = "ops", localPort = 3082),
         lockTimeoutSeconds = 10,
         startPath = "https://evil.example.com/",
+        externalMatchUrl = "ftp://invalid.example.com",
       )
 
     assertTrue(repo.saveProfile(pDaily) is SaveProfileResult.Saved)
@@ -230,16 +233,19 @@ class ProfileRepositoryTest {
     assertTrue(loadedDaily.autoConnectOnColdStart)
     assertTrue(loadedDaily.allowColdStartSessionResume)
     assertEquals("/dashboard", loadedDaily.startPath)
+    assertEquals("https://daily.internal/app", loadedDaily.externalMatchUrl)
 
     val loadedProd = repo.connectionProfile("prod")!!
     assertEquals(-1, loadedProd.lockTimeoutSeconds)
     assertFalse(loadedProd.autoConnectOnColdStart)
     assertFalse(loadedProd.allowColdStartSessionResume)
     assertEquals("/ops/panel?env=prod", loadedProd.startPath)
+    assertEquals("prod.internal:8443", loadedProd.externalMatchUrl)
 
     val loadedStrict = repo.connectionProfile("strict")!!
     assertEquals(30, loadedStrict.lockTimeoutSeconds)
     assertEquals("/", loadedStrict.startPath)
+    assertEquals("", loadedStrict.externalMatchUrl)
 
     // Updating one profile's lock timeout does not affect sibling profiles.
     val updatedProd = loadedProd.copy(lockTimeoutSeconds = 14_400)

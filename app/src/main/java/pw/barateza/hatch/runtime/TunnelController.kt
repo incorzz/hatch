@@ -60,6 +60,7 @@ import pw.barateza.hatch.auth.SigningPurpose
 import pw.barateza.hatch.engine.HostKeyStore
 import pw.barateza.hatch.engine.TunnelEngine
 import pw.barateza.hatch.model.BusinessStartPath
+import pw.barateza.hatch.model.ExternalMatchUrl
 import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.Phase
 import pw.barateza.hatch.model.SshAuthMode
@@ -559,6 +560,7 @@ class TunnelController(
     val targetChanged = previous != null && isTargetChanged(previous.config, draft.config)
     val normalizedLockTimeout = BusinessLockPolicy.normalizeLockTimeoutSeconds(draft.lockTimeoutSeconds)
     val normalizedStartPath = BusinessStartPath.sanitize(draft.startPath)
+    val normalizedMatchUrl = ExternalMatchUrl.sanitize(draft.externalMatchUrl)
     val effectiveDraft =
       when {
         previous == null ->
@@ -566,18 +568,21 @@ class TunnelController(
             userDisconnected = true,
             lockTimeoutSeconds = normalizedLockTimeout,
             startPath = normalizedStartPath,
+            externalMatchUrl = normalizedMatchUrl,
           )
         targetChanged ->
           draft.copy(
             userDisconnected = true,
             lockTimeoutSeconds = normalizedLockTimeout,
             startPath = normalizedStartPath,
+            externalMatchUrl = normalizedMatchUrl,
           )
         else ->
           draft.copy(
             userDisconnected = previous.userDisconnected,
             lockTimeoutSeconds = normalizedLockTimeout,
             startPath = normalizedStartPath,
+            externalMatchUrl = normalizedMatchUrl,
           )
       }
     val result = settings.saveProfile(effectiveDraft)

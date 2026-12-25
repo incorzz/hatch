@@ -88,4 +88,20 @@ class BusinessOriginPolicyTest {
     assertFalse(policy.isAllowedSubresource("file", "", -1))
     assertFalse(policy.isAllowedSubresource("content", "com.android.providers", -1))
   }
+
+  @Test
+  fun resolveTargetUrlOrNullAcceptsOnlyValidSameOriginRelativePaths() {
+    val policy = BusinessOriginPolicy("http", "127.0.0.1", 3080, "/dashboard")
+
+    assertNull(policy.resolveTargetUrlOrNull(null))
+    assertNull(policy.resolveTargetUrlOrNull("  "))
+    assertEquals("http://127.0.0.1:3080/tasks/42?tab=diff#top", policy.resolveTargetUrlOrNull("/tasks/42?tab=diff#top"))
+    assertEquals("http://127.0.0.1:3080/tasks/42", policy.resolveTargetUrlOrNull("tasks/42"))
+
+    assertNull(policy.resolveTargetUrlOrNull("https://evil.example.com/"))
+    assertNull(policy.resolveTargetUrlOrNull("//evil.example.com/"))
+    assertNull(policy.resolveTargetUrlOrNull("javascript:alert(1)"))
+    assertNull(policy.resolveTargetUrlOrNull("/auth/login"))
+    assertNull(policy.resolveTargetUrlOrNull("/auth/logged-out"))
+  }
 }

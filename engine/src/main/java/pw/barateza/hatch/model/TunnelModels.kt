@@ -1,5 +1,6 @@
 package pw.barateza.hatch.model
 
+import java.net.URI
 import java.util.Locale
 
 /**
@@ -218,6 +219,122 @@ object BusinessStartPath {
     sanitize(raw).substringBefore('#').ifEmpty { DEFAULT }
 }
 
+/** Parsed external domain/origin/path-prefix rule bound to a [TunnelProfile] for App Link matching. */
+data class ExternalMatchRule(
+  val scheme: String?,
+  val host: String,
+  val port: Int?,
+  val pathPrefix: String,
+  val canonicalText: String,
+) {
+  val formattedHost: String
+    get() = if (HostEndpoint.isIpv6Literal(host)) "[$host]" else host
+
+  /** Builds a concrete target URL for copying an example external App Link in Settings. */
+  fun toExampleTargetUrl(fallbackStartPath: String = BusinessStartPath.DEFAULT): String {
+    val effectiveScheme = scheme ?: "https"
+    val portPart = port?.let { ":$it" }.orEmpty()
+    val effectivePath =
+      if (pathPrefix != BusinessStartPath.DEFAULT) {
+        pathPrefix
+      } else {
+        BusinessStartPath.sanitize(fallbackStartPath)
+      }
+    return "$effectiveScheme://$formattedHost$portPart$effectivePath"
+  }
+}
+
+/**
+ * Validation & normalization for a profile's optional external match address (e.g. `app.example.com`,
+ * `app.example.com:3080`, or `https://corp.example.com/app-a`).
+ *
+ * Used strictly as a local routing key when matching an external deep link URL to a saved profile;
+ * Hatch never connects to or loads this external address directly.
+ */
+object ExternalMatchUrl {
+  const val MAX_LENGTH: Int = 256
+
+  fun parseOrNull(raw: String): ExternalMatchRule? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed.length > MAX_LENGTH) return null
+    if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) return null
+    if ('\\' in trimmed || '?' in trimmed || '#' in trimmed) return null
+
+    val hasSchemeSeparator = trimmed.contains("://")
+    val explicitScheme: String?
+    val uriInput: String
+    if (hasSchemeSeparator) {
+      val candidateScheme = trimmed.substringBefore("://").lowercase(Locale.ROOT)
+      if (candidateScheme != "http" && candidateScheme != "https") return null
+      explicitScheme = candidateScheme
+      uriInput = trimmed
+    } else {
+      explicitScheme = null
+      uriInput = "https://$trimmed"
+    }
+
+    val uri = runCatching { URI(uriInput) }.getOrNull() ?: return null
+    if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) return null
+
+    val rawHost = uri.host ?: return null
+    val normalizedHost = HostEndpoint.normalizeHost(rawHost)
+    if (!HostEndpoint.isValidConnectHost(normalizedHost)) return null
+
+    val explicitPort =
+      when {
+        uri.port == -1 -> null
+        uri.port in 1..65535 -> uri.port
+        else -> return null
+      }
+
+    val rawPath = uri.rawPath.orEmpty()
+    val normalizedPathPrefix =
+      if (rawPath.isEmpty() || rawPath == "/") {
+        BusinessStartPath.DEFAULT
+      } else {
+        val validated = BusinessStartPath.normalizeOrNull(rawPath) ?: return null
+        if ('?' in validated || '#' in validated) return null
+        validated.trimEnd('/').ifEmpty { BusinessStartPath.DEFAULT }
+      }
+
+    val formattedHost =
+      if (HostEndpoint.isIpv6Literal(normalizedHost)) "[$normalizedHost]" else normalizedHost
+    val schemePart = explicitScheme?.let { "$it://" }.orEmpty()
+    val portPart = explicitPort?.let { ":$it" }.orEmpty()
+    val pathPart = if (normalizedPathPrefix == BusinessStartPath.DEFAULT) "" else normalizedPathPrefix
+
+    return ExternalMatchRule(
+      scheme = explicitScheme,
+      host = normalizedHost,
+      port = explicitPort,
+      pathPrefix = normalizedPathPrefix,
+      canonicalText = "$schemePart$formattedHost$portPart$pathPart",
+    )
+  }
+
+  /**
+   * Returns `""` when blank, canonical normalized text when valid, or `null` when malformed.
+   */
+  fun normalizeOrNull(raw: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    return parseOrNull(trimmed)?.canonicalText
+  }
+
+  /** Defensive sanitizer for persisted or imported values; falls back to `""` on invalid input. */
+  fun sanitize(raw: String?): String = raw?.let(::normalizeOrNull) ?: ""
+
+  /**
+   * Boundary-aware path prefix check: `/app` matches `/app` and `/app/tasks/1`, but not `/apple`.
+   */
+  fun matchesPathPrefix(targetPath: String, pathPrefix: String): Boolean {
+    val cleanPrefix = pathPrefix.trimEnd('/').ifEmpty { BusinessStartPath.DEFAULT }
+    if (cleanPrefix == BusinessStartPath.DEFAULT) return true
+    val pathOnly = targetPath.substringBefore('?').substringBefore('#')
+    return pathOnly == cleanPrefix || pathOnly.startsWith("$cleanPrefix/")
+  }
+}
+
 /** A named Hatch SSH tunnel and workspace configuration persisted independently per profile. */
 data class TunnelProfile(
   val id: String,
@@ -237,6 +354,12 @@ data class TunnelProfile(
   val allowColdStartSessionResume: Boolean = true,
   /** Same-origin relative path opened in the business WebView (e.g. `/` or `/dashboard`). */
   val startPath: String = BusinessStartPath.DEFAULT,
+  /**
+   * Optional external domain / origin / path-prefix used solely to match incoming external App
+   * Links to this profile (e.g. `app.example.com`, `app.example.com:3080`, `https://corp.internal/app`).
+   * When blank, external URLs fall back to matching [TunnelConfig.host] and [TunnelConfig.remotePort].
+   */
+  val externalMatchUrl: String = "",
 ) {
   val displayName: String
     get() =
@@ -247,7 +370,8 @@ data class TunnelProfile(
   override fun toString(): String =
     "TunnelProfile(id=$id, name=$name, userDisconnected=$userDisconnected, " +
       "lockTimeoutSeconds=$lockTimeoutSeconds, autoConnectOnColdStart=$autoConnectOnColdStart, " +
-      "allowColdStartSessionResume=$allowColdStartSessionResume, startPath=$startPath, config=$config)"
+      "allowColdStartSessionResume=$allowColdStartSessionResume, startPath=$startPath, " +
+      "externalMatchUrl=$externalMatchUrl, config=$config)"
 
   companion object {
     const val LOCK_TIMEOUT_IMMEDIATE_SECONDS: Int = -1

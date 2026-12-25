@@ -20,6 +20,7 @@ import pw.barateza.hatch.auth.BusinessAuthState
 import pw.barateza.hatch.auth.BusinessLockPolicy
 import pw.barateza.hatch.engine.HostKeyFingerprint
 import pw.barateza.hatch.model.BusinessStartPath
+import pw.barateza.hatch.model.ExternalMatchUrl
 import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.SshAuthMode
 import pw.barateza.hatch.model.TunnelConfig
@@ -91,6 +92,7 @@ data class BackupProfileRecord(
   val autoConnectOnColdStart: Boolean = true,
   val allowColdStartSessionResume: Boolean = true,
   val startPath: String = BusinessStartPath.DEFAULT,
+  val externalMatchUrl: String = "",
 ) {
   override fun toString(): String =
     "BackupProfileRecord(" +
@@ -102,7 +104,8 @@ data class BackupProfileRecord(
       "baseDelayMs=$baseDelayMs, maxDelayMs=$maxDelayMs, jitter=$jitter, " +
       "keepAliveSeconds=$keepAliveSeconds, adaptive=$adaptive, " +
       "lockTimeoutSeconds=$lockTimeoutSeconds, autoConnectOnColdStart=$autoConnectOnColdStart, " +
-      "allowColdStartSessionResume=$allowColdStartSessionResume, startPath=$startPath)"
+      "allowColdStartSessionResume=$allowColdStartSessionResume, startPath=$startPath, " +
+      "externalMatchUrl=$externalMatchUrl)"
 
   private fun redact(secret: String): String = if (secret.isEmpty()) "<empty>" else "<redacted>"
 
@@ -132,6 +135,7 @@ data class BackupProfileRecord(
         autoConnectOnColdStart = profile.autoConnectOnColdStart,
         allowColdStartSessionResume = profile.allowColdStartSessionResume,
         startPath = BusinessStartPath.sanitize(profile.startPath),
+        externalMatchUrl = ExternalMatchUrl.sanitize(profile.externalMatchUrl),
       )
   }
 }
@@ -507,6 +511,12 @@ object ConfigBackupCrypto {
           "备份中存在无效的业务起始路径。",
         )
       }
+      if (ExternalMatchUrl.normalizeOrNull(record.externalMatchUrl) == null) {
+        throw BackupFormatException(
+          BackupErrorKind.INVALID_PAYLOAD,
+          "备份中存在无效的外部链接匹配地址。",
+        )
+      }
     }
     for (hostKey in payload.hostKeys) {
       if (hostKey.port !in ProfilePortPolicy.MIN_PORT..ProfilePortPolicy.MAX_PORT ||
@@ -674,6 +684,7 @@ object ConfigBackupPlanner {
           autoConnectOnColdStart = record.autoConnectOnColdStart,
           allowColdStartSessionResume = record.allowColdStartSessionResume,
           startPath = BusinessStartPath.sanitize(record.startPath),
+          externalMatchUrl = ExternalMatchUrl.sanitize(record.externalMatchUrl),
         )
       entries.add(PlannedProfileImport(profile = profile, originalLocalPort = record.localPort))
     }

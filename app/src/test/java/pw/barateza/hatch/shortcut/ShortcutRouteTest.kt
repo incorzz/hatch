@@ -26,4 +26,18 @@ class ShortcutRouteTest {
     assertNull(ShortcutRoute.parseProfileId(ShortcutRoute.ACTION_OPEN_SHORTCUT, "hatch://profile/abc?url=evil"))
     assertNull(ShortcutRoute.parseProfileId(ShortcutRoute.ACTION_OPEN_SHORTCUT, null))
   }
+
+  @Test
+  fun parsesAndRevalidatesOptionalTargetPathExtra() {
+    assertEquals(TargetPathParseResult.Absent, ShortcutRoute.parseTargetPath(null))
+    assertEquals(TargetPathParseResult.Absent, ShortcutRoute.parseTargetPath("   "))
+    assertEquals(
+      TargetPathParseResult.Valid("/tasks/123?tab=logs"),
+      ShortcutRoute.parseTargetPath("tasks/123?tab=logs"),
+    )
+    assertEquals(TargetPathParseResult.Invalid, ShortcutRoute.parseTargetPath("https://evil.example.com/"))
+    assertEquals(TargetPathParseResult.Invalid, ShortcutRoute.parseTargetPath("//evil.example.com/"))
+    assertEquals(TargetPathParseResult.Invalid, ShortcutRoute.parseTargetPath("/auth/login"))
+    assertEquals(TargetPathParseResult.Invalid, ShortcutRoute.parseTargetPath("javascript:alert(1)"))
+  }
 }

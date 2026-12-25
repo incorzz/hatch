@@ -427,6 +427,7 @@ class ConfigBackupTest {
         autoConnectOnColdStart = true,
         allowColdStartSessionResume = true,
         startPath = "/dashboard",
+        externalMatchUrl = "https://daily.internal/app",
       )
     val pStrict =
       TunnelProfile(
@@ -437,6 +438,7 @@ class ConfigBackupTest {
         autoConnectOnColdStart = false,
         allowColdStartSessionResume = false,
         startPath = "/ops/admin",
+        externalMatchUrl = "prod.internal:8443",
       )
 
     val modernPayload =
@@ -445,7 +447,7 @@ class ConfigBackupTest {
         activeProfileId = "p-never",
         hostKeys = emptyMap(),
         globalSettings = BackupGlobalSettings(invalidateOnBiometricEnrollment = true),
-        appVersion = "0.4.2",
+        appVersion = "0.4.3",
       )
     val modernPlan =
       ConfigBackupPlanner.planImport(modernPayload, emptyList(), emptyMap(), BackupImportMode.REPLACE)
@@ -453,13 +455,15 @@ class ConfigBackupTest {
     assertTrue(modernPlan.entries[0].profile.autoConnectOnColdStart)
     assertTrue(modernPlan.entries[0].profile.allowColdStartSessionResume)
     assertEquals("/dashboard", modernPlan.entries[0].profile.startPath)
+    assertEquals("https://daily.internal/app", modernPlan.entries[0].profile.externalMatchUrl)
 
     assertEquals(-1, modernPlan.entries[1].profile.lockTimeoutSeconds)
     assertFalse(modernPlan.entries[1].profile.autoConnectOnColdStart)
     assertFalse(modernPlan.entries[1].profile.allowColdStartSessionResume)
     assertEquals("/ops/admin", modernPlan.entries[1].profile.startPath)
+    assertEquals("prod.internal:8443", modernPlan.entries[1].profile.externalMatchUrl)
 
-    // Tampered backup with off-origin or auth-path startPath must be rejected.
+    // Tampered backup with off-origin or auth-path startPath or invalid externalMatchUrl must be rejected.
     assertBackupError(BackupErrorKind.INVALID_PAYLOAD) {
       ConfigBackupCrypto.validatePayload(
         modernPayload.copy(
@@ -471,6 +475,13 @@ class ConfigBackupTest {
       ConfigBackupCrypto.validatePayload(
         modernPayload.copy(
           profiles = listOf(BackupProfileRecord(id = "bad-auth", host = "a.example.com", startPath = "/auth/login")),
+        ),
+      )
+    }
+    assertBackupError(BackupErrorKind.INVALID_PAYLOAD) {
+      ConfigBackupCrypto.validatePayload(
+        modernPayload.copy(
+          profiles = listOf(BackupProfileRecord(id = "bad-match", host = "a.example.com", externalMatchUrl = "https://a.com?q=1")),
         ),
       )
     }

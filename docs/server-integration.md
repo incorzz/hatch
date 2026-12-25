@@ -259,3 +259,59 @@ Set-Cookie: hatch_session=<高熵随机Token>; Path=/; HttpOnly; SameSite=Lax; M
 - [ ] **会话失效回锁**：服务端手动删除会话或返回 `401` → 前端跳 `/auth/login` → App 清理业务 Cookie 并回到锁定页，重新生物识别后可再次进入。
 - [ ] **退出与撤销**：App 菜单点 **Log out** 触发 `POST /auth/logout` 并清本地状态（断网时本地也能立即退出）；服务端删除 `keyId` 后，旧会话立即失效且无法再通过 `/auth/challenge`。
 - [ ] **切网与后台恢复**：Wi-Fi ↔ 蜂窝切换后隧道自动恢复，页面输入不丢失、`hatch-reconnected` 触发实时连接重建且无重复写请求；切后台超过锁定时限返回时先遮盖页面再要求生物识别刷新会话。
+
+---
+
+## 7. 从飞书等外部应用通过 HTTPS App Links 拉起 Hatch
+
+Hatch 支持通过已验证的 Android App Links（域名 `https://incorzz.github.io`，校验文件托管在 `https://incorzz.github.io/.well-known/assetlinks.json`）从飞书消息、机器人卡片或其他支持 HTTPS 跳转的应用中直接拉起目标服务对应的单配置独立锁定窗口（复用 `ShortcutWorkspaceActivity`），并完整保留业务站内相对路径（含查询参数与内层锚点）。
+
+跳链**不感知客户端的 `profileId` 或配置名**，只需传入业务的完整 URL；目标地址放在 `#url=...` 片段中，即使落入 GitHub Pages 兜底网页，目标域名与路径也不会通过 HTTP 请求发送给 GitHub 服务器。
+
+### 7.1 链接格式
+
+```text
+https://incorzz.github.io/hatch/open/?lk_mobile_jump_to_browser=true#url=<URL编码后的完整业务URL>
+```
+
+示例（目标业务地址为 `https://harness.example.com/tasks/123?tab=logs#bottom`）：
+
+```text
+https://incorzz.github.io/hatch/open/?lk_mobile_jump_to_browser=true#url=https%3A%2F%2Fharness.example.com%2Ftasks%2F123%3Ftab%3Dlogs%23bottom
+```
+
+| 组成部分 | 必填 | 说明 |
+|---|---|---|
+| `#url=<完整URL>` | 是 | 目标服务的完整 `http://` 或 `https://` 地址（如 `https://harness.example.com/tasks/123` 或 `http://vps.example.com:3080/runs/42`），建议做 `encodeURIComponent` 编码（若包含内层 `#anchor` 必须编码为 `%23`）。仅作为本地路由匹配键，Hatch 绝不会直连此外部地址 |
+| `lk_mobile_jump_to_browser=true` | 推荐（飞书场景） | 飞书移动端（V7.11+）强制跳出内置浏览器参数，便于直接命中系统 Android App Links；若仍落入飞书内置 WebView 或系统浏览器，兜底页会在本地读取 `#url=...` 并通过本机 `intent://` / `hatch://open` 拉起 Hatch |
+
+### 7.2 本地 Profile 自动匹配规则
+
+1. **优先匹配显式配置「外部链接匹配地址」**：每个配置可在 **配置设置 → 外部链接匹配地址（可选）** 填写域名、域名:端口或带路径前缀的地址（如 `harness.example.com`、`harness.example.com:3080`、`https://corp.internal/app-a`）。命中时按「显式端口匹配 > 路径最长前缀匹配（边界对齐，如 `/app-a` 不匹配 `/app-ab`）」消歧。
+2. **未填写时自动兜底匹配**：自动匹配 `SSH 主机`（`config.host`）；若目标 URL 含显式端口则要求匹配 `远程端口`（`config.remotePort`）；同主机多配置时按 `startPath` 最长前缀消歧。
+3. **保留完整相对路径 & 冲突 Fail-Closed**：匹配成功后，丢弃外部域名/端口，将目标 URL 的完整相对路径（含 query 与内层 fragment，经 `BusinessStartPath` 严格校验，禁止 `/auth/login` 等保留路径）直接加载到该配置绑定的 `http://127.0.0.1:<localPort>` SSH 隧道中。若无匹配或同时命中多个同优先级配置，拒绝盲选并展示明确提示。
+
+### 7.3 飞书消息卡片按钮示例（JSON 2.0）
+
+```json
+{
+  "tag": "button",
+  "text": {
+    "tag": "plain_text",
+    "content": "在 Hatch 中打开"
+  },
+  "type": "primary",
+  "behaviors": [
+    {
+      "type": "open_url",
+      "default_url": "https://harness.example.com/tasks/123",
+      "android_url": "https://incorzz.github.io/hatch/open/?lk_mobile_jump_to_browser=true#url=https%3A%2F%2Fharness.example.com%2Ftasks%2F123"
+    }
+  ]
+}
+```
+
+### 7.4 安全与窗口行为
+
+- **复用单配置独立窗口**：同一本地配置的桌面快捷方式与任意多条不同路径的外部跳链都会复用同一个 Android Recents 文档任务，不会堆积重复卡片，且严格锁定在该配置内（无工作区切换器和设置入口）。
+- **零信任外部目标**：外部链接永远不能让 Hatch 直连外域或篡改 SSH 配置，且依然完整受生物识别 ECDSA 登录、冷启动会话探活、`FLAG_SECURE` 和同源 WebView 隔离保护。

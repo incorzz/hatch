@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -57,6 +58,7 @@ import pw.barateza.hatch.auth.AuthPhase
 import pw.barateza.hatch.model.Phase
 import pw.barateza.hatch.runtime.HatchRuntime
 import pw.barateza.hatch.shortcut.ShortcutRoute
+import pw.barateza.hatch.shortcut.TargetPathParseResult
 import pw.barateza.hatch.theme.HatchPalette
 import pw.barateza.hatch.theme.HatchTheme
 import pw.barateza.hatch.ui.auth.LockScreen
@@ -77,17 +79,24 @@ import pw.barateza.hatch.ui.web.BusinessWebViewScreen
  */
 class ShortcutWorkspaceActivity : FragmentActivity() {
   private var lockedProfileId: String? = null
+  private val deepLinkTargetPath = mutableStateOf<String?>(null)
+  private val deepLinkTargetNonce = mutableStateOf(0L)
+  private val launchTargetInvalid = mutableStateOf(false)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
     val profileId = ShortcutRoute.parseProfileId(intent?.action, intent?.dataString)
     lockedProfileId = profileId
+    applyTargetPathExtra(intent, isInitialLaunch = true)
 
     setContent {
       ShortcutWorkspaceRoot(
         activity = this,
         lockedProfileId = profileId,
+        invalidTargetPath = launchTargetInvalid.value,
+        targetPath = deepLinkTargetPath.value,
+        targetPathNonce = deepLinkTargetNonce.value,
         onMinimizeToHome = { moveTaskToBack(true) },
         onCloseTask = { finishAndRemoveTask() },
       )
@@ -100,7 +109,36 @@ class ShortcutWorkspaceActivity : FragmentActivity() {
     val incomingId = ShortcutRoute.parseProfileId(intent.action, intent.dataString)
     val locked = lockedProfileId
     if (incomingId != null && incomingId == locked) {
+      applyTargetPathExtra(intent, isInitialLaunch = false)
       HatchRuntime.peek()?.onShortcutEntered(incomingId)
+    }
+  }
+
+  private fun applyTargetPathExtra(intent: Intent?, isInitialLaunch: Boolean) {
+    when (val parsed = ShortcutRoute.parseTargetPath(intent?.getStringExtra(ShortcutRoute.EXTRA_TARGET_PATH))) {
+      TargetPathParseResult.Absent -> {
+        if (isInitialLaunch) {
+          deepLinkTargetPath.value = null
+          deepLinkTargetNonce.value = 0L
+          launchTargetInvalid.value = false
+        }
+      }
+      is TargetPathParseResult.Valid -> {
+        val rawNonce = intent?.getLongExtra(ShortcutRoute.EXTRA_NAVIGATION_NONCE, 0L) ?: 0L
+        val effectiveNonce = if (rawNonce > 0L) rawNonce else ShortcutRoute.nextNavigationNonce()
+        deepLinkTargetPath.value = parsed.normalizedPath
+        deepLinkTargetNonce.value = effectiveNonce
+        launchTargetInvalid.value = false
+      }
+      TargetPathParseResult.Invalid -> {
+        if (isInitialLaunch) {
+          deepLinkTargetPath.value = null
+          deepLinkTargetNonce.value = 0L
+          launchTargetInvalid.value = true
+        } else {
+          Toast.makeText(this, "外部链接中的目标路径无效，已拦截。", Toast.LENGTH_SHORT).show()
+        }
+      }
     }
   }
 }
@@ -109,18 +147,26 @@ class ShortcutWorkspaceActivity : FragmentActivity() {
 private fun ShortcutWorkspaceRoot(
   activity: FragmentActivity,
   lockedProfileId: String?,
+  invalidTargetPath: Boolean,
+  targetPath: String?,
+  targetPathNonce: Long,
   onMinimizeToHome: () -> Unit,
   onCloseTask: () -> Unit,
 ) {
   val controller = HatchRuntime.controller
   val rootView = LocalView.current
 
-  if (lockedProfileId == null) {
+  if (lockedProfileId == null || invalidTargetPath) {
     SideEffect { configureSystemBars(activity, rootView, requireSecure = false) }
     HatchTheme(darkTheme = true) {
       ShortcutUnavailableScreen(
-        title = "快捷方式无效",
-        detail = "无法识别该桌面快捷方式对应的配置，请返回 Hatch 主应用重新创建。",
+        title = if (invalidTargetPath) "链接路径无效" else "快捷方式无效",
+        detail =
+          if (invalidTargetPath) {
+            "外部唤起链接包含不合法的目标路径。仅允许打开该配置业务站点内的相对路径。"
+          } else {
+            "无法识别该桌面快捷方式或外部链接对应的配置，请返回 Hatch 主应用检查配置。"
+          },
         onClose = onCloseTask,
       )
     }
@@ -245,6 +291,8 @@ private fun ShortcutWorkspaceRoot(
             tunnelState = current.tunnel,
             webViewPool = HatchRuntime.webViewPool,
             lockedToSingleProfile = true,
+            targetPath = targetPath,
+            targetPathNonce = targetPathNonce,
             onOpenSwitcher = null,
             onOpenSettings = null,
             onBackAtRoot = onMinimizeToHome,
@@ -321,7 +369,7 @@ private fun configureSystemBars(
 }
 
 @Composable
-private fun ShortcutUnavailableScreen(
+internal fun ShortcutUnavailableScreen(
   title: String,
   detail: String,
   onClose: () -> Unit,
