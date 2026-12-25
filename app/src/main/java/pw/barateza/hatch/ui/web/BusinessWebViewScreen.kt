@@ -2,6 +2,7 @@ package pw.barateza.hatch.ui.web
 
 import android.app.Activity
 import android.view.ViewGroup
+import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
@@ -103,6 +104,7 @@ fun BusinessWebViewScreen(
   var restoredBanner by remember(profileId, policy.originUrl, policy.homeUrl, sessionEpoch) { mutableStateOf(false) }
 
   val initialNavigationUrl = remember(policy, targetPath) { policy.resolveTargetUrlOrNull(targetPath) ?: policy.homeUrl }
+  val canLoadNow = tunnelState.isLive
   val managed =
     remember(profileId, policy.originUrl, policy.homeUrl, sessionEpoch, recreateGeneration, reclaimGeneration) {
       webViewPool.acquireOrCreate(
@@ -114,27 +116,53 @@ fun BusinessWebViewScreen(
         onSessionExpired = { userLoggedOut -> latestOnSessionExpired(userLoggedOut) },
         forceRecreate = recreateGeneration > 0,
         initialUrl = initialNavigationUrl,
-        initialNavigationNonce = if (targetPath != null) targetPathNonce else 0L,
+        initialNavigationNonce = if (targetPath != null && canLoadNow) targetPathNonce else 0L,
+        deferInitialLoad = !canLoadNow,
       )
     }
 
   val progress by managed.progress.collectAsStateWithLifecycle()
   val rendererCrashed by managed.rendererCrashed.collectAsStateWithLifecycle()
+  val loadError by managed.mainFrameLoadError.collectAsStateWithLifecycle()
   val hostOwners by webViewPool.hostOwners.collectAsStateWithLifecycle()
   val ownsWebView = hostOwners[profileId] == hostToken
+  var autoRetriedErrorUrl by remember(managed, sessionEpoch) { mutableStateOf<String?>(null) }
 
-  // Navigate an already-retained live WebView when a new external deep link targets a specific path.
-  LaunchedEffect(managed, policy, targetPath, targetPathNonce, ownsWebView, rendererCrashed) {
+  // Navigate or complete deferred initial load ONLY once the SSH tunnel is live.
+  LaunchedEffect(managed, policy, targetPath, targetPathNonce, ownsWebView, rendererCrashed, tunnelState.isLive) {
+    if (!ownsWebView || rendererCrashed || !tunnelState.isLive) return@LaunchedEffect
+    val resolvedTarget = policy.resolveTargetUrlOrNull(targetPath)
     if (
-      ownsWebView &&
-        !rendererCrashed &&
-        targetPath != null &&
-        targetPathNonce > 0L &&
-        managed.lastHandledNavigationNonce != targetPathNonce
+      WebViewLoadGatePolicy.shouldDispatchNavigationNow(
+        ownsWebView = ownsWebView,
+        rendererCrashed = rendererCrashed,
+        isTunnelLive = tunnelState.isLive,
+        targetUrl = resolvedTarget,
+        targetNonce = targetPathNonce,
+        lastHandledNonce = managed.lastHandledNavigationNonce,
+      )
     ) {
-      val resolvedUrl = policy.resolveTargetUrlOrNull(targetPath) ?: return@LaunchedEffect
-      managed.lastHandledNavigationNonce = targetPathNonce
-      managed.webView.loadUrl(resolvedUrl)
+      autoRetriedErrorUrl = null
+      managed.loadAuthorizedUrl(resolvedTarget!!, targetPathNonce)
+    } else {
+      val pendingInitial = managed.pendingInitialUrl
+      if (pendingInitial != null) {
+        autoRetriedErrorUrl = null
+        managed.loadAuthorizedUrl(pendingInitial)
+      }
+    }
+  }
+
+  // If a transient ERR_CONNECTION_REFUSED occurs right as the tunnel comes up, retry once cleanly.
+  LaunchedEffect(managed, loadError, ownsWebView, rendererCrashed, tunnelState.isLive) {
+    val err = loadError ?: return@LaunchedEffect
+    if (!ownsWebView || rendererCrashed || !tunnelState.isLive) return@LaunchedEffect
+    if (err.errorCode == WebViewClient.ERROR_CONNECT && autoRetriedErrorUrl != err.url) {
+      autoRetriedErrorUrl = err.url
+      delay(450L)
+      if (managed.mainFrameLoadError.value?.url == err.url && tunnelState.isLive) {
+        managed.loadAuthorizedUrl(err.url)
+      }
     }
   }
 
@@ -310,7 +338,13 @@ fun BusinessWebViewScreen(
               if (rendererCrashed || !ownsWebView) {
                 recreateGeneration += 1
               } else {
-                managed.webView.reload()
+                val failedUrl = loadError?.url
+                autoRetriedErrorUrl = null
+                if (failedUrl != null) {
+                  managed.loadAuthorizedUrl(failedUrl)
+                } else {
+                  managed.webView.reload()
+                }
               }
             },
           )
@@ -479,6 +513,76 @@ fun BusinessWebViewScreen(
                   .clickable { reclaimGeneration += 1 }
                   .padding(horizontal = 16.dp, vertical = 10.dp),
             )
+          }
+        }
+      }
+
+      loadError != null -> {
+        val err = loadError!!
+        Box(
+          modifier = Modifier.fillMaxSize().background(SignalKit.field),
+          contentAlignment = Alignment.Center,
+        ) {
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(24.dp),
+          ) {
+            Text(
+              if (!tunnelState.isLive) "正在等待 SSH 隧道建立" else "无法打开业务页面",
+              color = SignalKit.paper,
+              fontFamily = SignalKit.sans,
+              fontSize = 16.sp,
+              fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+              if (!tunnelState.isLive) {
+                "SSH 隧道尚未就绪，连接恢复后将自动重新打开目标页面。"
+              } else {
+                err.description.ifBlank { "连接被拒绝（${policy.host}:${policy.port}），请确认隧道与远端服务状态。" }
+              },
+              color = SignalKit.body,
+              fontFamily = SignalKit.sans,
+              fontSize = 12.5.sp,
+              lineHeight = 18.sp,
+            )
+            if (tunnelState.isLive) {
+              Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                  "重连隧道并重试",
+                  color = SignalKit.onPaper,
+                  fontFamily = SignalKit.sans,
+                  fontWeight = FontWeight.SemiBold,
+                  fontSize = 12.5.sp,
+                  modifier =
+                    Modifier
+                      .clip(RoundedCornerShape(10.dp))
+                      .background(SignalKit.accent)
+                      .clickable {
+                        autoRetriedErrorUrl = null
+                        onRetryTunnel()
+                      }
+                      .padding(horizontal = 14.dp, vertical = 10.dp),
+                )
+                Text(
+                  "重新加载",
+                  color = SignalKit.paper,
+                  fontFamily = SignalKit.sans,
+                  fontWeight = FontWeight.Medium,
+                  fontSize = 12.5.sp,
+                  modifier =
+                    Modifier
+                      .clip(RoundedCornerShape(10.dp))
+                      .background(SignalKit.surface)
+                      .border(1.dp, SignalKit.hairline, RoundedCornerShape(10.dp))
+                      .clickable {
+                        autoRetriedErrorUrl = null
+                        managed.loadAuthorizedUrl(err.url)
+                      }
+                      .padding(horizontal = 14.dp, vertical = 10.dp),
+                )
+              }
+            }
           }
         }
       }

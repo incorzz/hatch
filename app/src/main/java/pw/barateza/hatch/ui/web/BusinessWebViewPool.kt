@@ -4,12 +4,14 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.MutableContextWrapper
+import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.net.http.SslError
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -52,6 +54,46 @@ object WebViewPoolPolicy {
 }
 
 /**
+ * Pure policy gating WebView mounting and deep-link navigation on live SSH tunnel readiness so
+ * Hatch never fires `loadUrl("http://127.0.0.1:<port>...")` into an unbound local port.
+ */
+object WebViewLoadGatePolicy {
+  fun shouldDisplayBusinessSurface(
+    isUnlocked: Boolean,
+    hasValidOrigin: Boolean,
+    isTunnelLive: Boolean,
+    hasRetainedPage: Boolean,
+    hasPendingNavigation: Boolean,
+  ): Boolean {
+    if (!isUnlocked || !hasValidOrigin) return false
+    if (isTunnelLive) return true
+    return hasRetainedPage && !hasPendingNavigation
+  }
+
+  fun shouldDispatchNavigationNow(
+    ownsWebView: Boolean,
+    rendererCrashed: Boolean,
+    isTunnelLive: Boolean,
+    targetUrl: String?,
+    targetNonce: Long,
+    lastHandledNonce: Long,
+  ): Boolean =
+    ownsWebView &&
+      !rendererCrashed &&
+      isTunnelLive &&
+      targetUrl != null &&
+      targetNonce > 0L &&
+      lastHandledNonce != targetNonce
+}
+
+/** Main-frame load failure captured by the hardened business WebView (always same-origin). */
+data class MainFrameLoadError(
+  val url: String,
+  val errorCode: Int,
+  val description: String,
+)
+
+/**
  * Process-scoped pool of hardened business [WebView] instances keyed by `profileId`.
  *
  * - Keeps unlocked pages alive across workspace switches so unsubmitted form inputs, scroll
@@ -83,12 +125,15 @@ class BusinessWebViewPool(
     val webView: WebView,
     internal var onSessionExpired: (userLoggedOut: Boolean) -> Unit,
     internal var lastHandledNavigationNonce: Long = 0L,
+    internal var pendingInitialUrl: String? = null,
   ) {
     private val _progress = MutableStateFlow(0)
     private val _rendererCrashed = MutableStateFlow(false)
+    private val _mainFrameLoadError = MutableStateFlow<MainFrameLoadError?>(null)
 
     val progress: StateFlow<Int> = _progress.asStateFlow()
     val rendererCrashed: StateFlow<Boolean> = _rendererCrashed.asStateFlow()
+    val mainFrameLoadError: StateFlow<MainFrameLoadError?> = _mainFrameLoadError.asStateFlow()
 
     internal fun updateProgress(value: Int) {
       _progress.value = value
@@ -96,6 +141,25 @@ class BusinessWebViewPool(
 
     internal fun markRendererCrashed() {
       _rendererCrashed.value = true
+    }
+
+    internal fun recordMainFrameError(url: String, errorCode: Int, description: String) {
+      _mainFrameLoadError.value = MainFrameLoadError(url, errorCode, description)
+    }
+
+    internal fun clearMainFrameError() {
+      _mainFrameLoadError.value = null
+    }
+
+    /** Loads a validated same-origin URL, clearing any previous main-frame error or deferred load. */
+    fun loadAuthorizedUrl(url: String, navigationNonce: Long = 0L) {
+      if (!url.startsWith("$originUrl/")) return
+      pendingInitialUrl = null
+      _mainFrameLoadError.value = null
+      if (navigationNonce > 0L) {
+        lastHandledNavigationNonce = navigationNonce
+      }
+      webView.loadUrl(url)
     }
   }
 
@@ -114,6 +178,7 @@ class BusinessWebViewPool(
     forceRecreate: Boolean = false,
     initialUrl: String = policy.homeUrl,
     initialNavigationNonce: Long = 0L,
+    deferInitialLoad: Boolean = false,
   ): ManagedWebView {
     val existing = entries[profileId]
     if (
@@ -227,6 +292,32 @@ class BusinessWebViewPool(
               handler?.cancel()
             }
 
+            override fun onPageStarted(
+              view: WebView?,
+              url: String?,
+              favicon: Bitmap?,
+            ) {
+              if (url != null && !url.startsWith("chrome-error://")) {
+                managed.clearMainFrameError()
+              }
+            }
+
+            override fun onReceivedError(
+              view: WebView?,
+              request: WebResourceRequest?,
+              error: WebResourceError?,
+            ) {
+              if (request?.isForMainFrame != true) return
+              val failedUri = request.url ?: return
+              if (policy.classifyNavigation(failedUri) == NavigationDecision.ALLOW) {
+                managed.recordMainFrameError(
+                  url = failedUri.toString(),
+                  errorCode = error?.errorCode ?: WebViewClient.ERROR_UNKNOWN,
+                  description = error?.description?.toString().orEmpty(),
+                )
+              }
+            }
+
             override fun onRenderProcessGone(
               view: WebView?,
               detail: RenderProcessGoneDetail?,
@@ -249,11 +340,14 @@ class BusinessWebViewPool(
         contextWrapper = wrapper,
         webView = webView,
         onSessionExpired = onSessionExpired,
-        lastHandledNavigationNonce = initialNavigationNonce,
+        lastHandledNavigationNonce = if (deferInitialLoad) 0L else initialNavigationNonce,
+        pendingInitialUrl = if (deferInitialLoad) safeInitialUrl else null,
       )
     touch(profileId, managed)
     claimOwner(profileId, hostToken)
-    webView.loadUrl(safeInitialUrl)
+    if (!deferInitialLoad) {
+      webView.loadUrl(safeInitialUrl)
+    }
     evictIfNeeded()
     return managed
   }
@@ -276,23 +370,35 @@ class BusinessWebViewPool(
 
   /**
    * Dispatches the one-way `hatch-reconnected` DOM event to a retained page (even when it is
-   * currently in the background) so it can rebuild WebSockets without auto-reloading.
+   * currently in the background) so it can rebuild WebSockets without auto-reloading, or
+   * automatically reloads if the page had failed to load (e.g. `ERR_CONNECTION_REFUSED`) or was
+   * deferred while waiting for the tunnel.
    */
   fun notifyTunnelRecovered(profileId: String, timestampMillis: Long): Boolean {
     val entry = entries[profileId] ?: return false
     if (entry.rendererCrashed.value) return false
     entry.webView.post {
       runCatching {
-        entry.webView.evaluateJavascript(
-          "window.dispatchEvent(new CustomEvent('hatch-reconnected', { detail: { ts: $timestampMillis } }))",
-          null,
-        )
+        val pendingUrl = entry.pendingInitialUrl
+        val failedUrl = entry.mainFrameLoadError.value?.url
+        when {
+          pendingUrl != null -> entry.loadAuthorizedUrl(pendingUrl)
+          failedUrl != null -> entry.loadAuthorizedUrl(failedUrl)
+          else ->
+            entry.webView.evaluateJavascript(
+              "window.dispatchEvent(new CustomEvent('hatch-reconnected', { detail: { ts: $timestampMillis } }))",
+              null,
+            )
+        }
       }
     }
     return true
   }
 
   fun hasRetainedPage(profileId: String): Boolean = entries.containsKey(profileId)
+
+  fun hasHandledNavigation(profileId: String, navigationNonce: Long): Boolean =
+    navigationNonce > 0L && entries[profileId]?.lastHandledNavigationNonce == navigationNonce
 
   fun destroy(profileId: String) {
     val entry = entries[profileId] ?: return

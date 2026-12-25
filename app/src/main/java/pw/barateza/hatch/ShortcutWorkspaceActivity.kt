@@ -66,6 +66,7 @@ import pw.barateza.hatch.ui.identity.SignalKit
 import pw.barateza.hatch.ui.security.HostKeyDialog
 import pw.barateza.hatch.ui.web.BusinessOriginPolicy
 import pw.barateza.hatch.ui.web.BusinessWebViewScreen
+import pw.barateza.hatch.ui.web.WebViewLoadGatePolicy
 
 /**
  * Standalone document-task Activity launched by a pinned home-screen shortcut.
@@ -89,6 +90,11 @@ class ShortcutWorkspaceActivity : FragmentActivity() {
     val profileId = ShortcutRoute.parseProfileId(intent?.action, intent?.dataString)
     lockedProfileId = profileId
     applyTargetPathExtra(intent, isInitialLaunch = true)
+    // Start/arm the target profile synchronously BEFORE Compose renders Frame 1 so an unlocked
+    // stale slot whose SSH tunnel is down cannot fire WebView.loadUrl before the tunnel is live.
+    if (profileId != null && !launchTargetInvalid.value) {
+      HatchRuntime.controller.onShortcutEntered(profileId)
+    }
 
     setContent {
       ShortcutWorkspaceRoot(
@@ -176,15 +182,11 @@ private fun ShortcutWorkspaceRoot(
   val sessionFlow = remember(lockedProfileId) { controller.sessionFlow(lockedProfileId) }
   val session by sessionFlow.collectAsStateWithLifecycle(initialValue = null)
   val profiles by controller.profiles.collectAsStateWithLifecycle()
+  val retainedIds by HatchRuntime.webViewPool.retainedIds.collectAsStateWithLifecycle()
   val profileExists = remember(profiles, lockedProfileId) { profiles.any { it.id == lockedProfileId } }
 
   val lifecycleOwner = LocalLifecycleOwner.current
   var isResumed by remember { mutableStateOf(false) }
-
-  // Connect & arm biometric auth ONLY for this locked profile.
-  LaunchedEffect(lockedProfileId) {
-    controller.onShortcutEntered(lockedProfileId)
-  }
 
   // Label the Android Recents document card with this profile's display name.
   val displayName = session?.profile?.displayName
@@ -254,10 +256,20 @@ private fun ShortcutWorkspaceRoot(
         startPath = session?.profile?.startPath ?: "/",
       )
     }
+  val hasRetainedPage = lockedProfileId in retainedIds
+  val hasPendingNavigation =
+    targetPath != null &&
+      targetPathNonce > 0L &&
+      !HatchRuntime.webViewPool.hasHandledNavigation(lockedProfileId, targetPathNonce)
   val showBusinessPage =
     session != null &&
-      session!!.auth.isUnlocked &&
-      businessPolicy != null
+      WebViewLoadGatePolicy.shouldDisplayBusinessSurface(
+        isUnlocked = session!!.auth.isUnlocked,
+        hasValidOrigin = businessPolicy != null,
+        isTunnelLive = session!!.tunnel.isLive,
+        hasRetainedPage = hasRetainedPage,
+        hasPendingNavigation = hasPendingNavigation,
+      )
 
   SideEffect {
     configureSystemBars(activity, rootView, requireSecure = showBusinessPage)
@@ -282,7 +294,7 @@ private fun ShortcutWorkspaceRoot(
 
         showBusinessPage -> {
           val current = session!!
-          val policy = businessPolicy
+          val policy = businessPolicy!!
           BusinessWebViewScreen(
             profileId = lockedProfileId,
             profileTitle = current.profile.displayName,

@@ -1668,6 +1668,24 @@ class TunnelController(
           autoPromptOnExpired = true,
         )
       }
+      tunnelState.phase == Phase.RETRYING -> {
+        if (profile.config.host.isBlank() || profile.config.sshUser.isBlank() || !hasCredentials(profile.config)) {
+          slot.runtime.update {
+            it.copy(
+              auth =
+                it.auth.copy(
+                  phase = AuthPhase.LOCKED,
+                  keyInfo = keyInfo,
+                  message = "该配置尚未完成 SSH 主机或认证信息设置，请打开 Hatch 主应用完善配置。",
+                ),
+              autoPromptPending = false,
+            )
+          }
+        } else {
+          // Reconnect immediately rather than waiting out retry backoff on explicit user launch.
+          startTunnel(profile.id, autoPrompt = true)
+        }
+      }
       tunnelState.isBusy -> {
         slot.runtime.update {
           it.copy(
