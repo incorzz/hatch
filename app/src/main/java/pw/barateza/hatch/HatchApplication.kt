@@ -15,7 +15,10 @@ class HatchApplication : Application() {
     super.onCreate()
     // Single shared ConnectivityManager default-network monitor for all concurrent tunnel engines.
     val sharedNetworkMonitor = NetworkMonitor(this)
-    HatchRuntime.init(this) { context -> RealTunnelEngine(context, sharedNetworkMonitor) }
+    HatchRuntime.init(
+      context = this,
+      onRefreshNetwork = sharedNetworkMonitor::refresh,
+    ) { context -> RealTunnelEngine(context, sharedNetworkMonitor) }
 
     foregroundTracker =
       ProcessForegroundTracker(

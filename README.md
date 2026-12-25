@@ -88,7 +88,6 @@ before approving; later key changes are fatal until you explicitly forget the pi
 
 - Credentials and tokens are encrypted at rest with a non-exportable Android Keystore key.
 - SSH host keys are trust-on-first-use pinned. A mismatch is fatal and never auto-retried.
-- `FLAG_SECURE` protects Settings and the business WebView against screenshots and recent-app thumbnails.
 - Diagnostics copied off-device redact JWTs, token URLs, cookies, private keys, and passwords.
 - `allowBackup=false`; there is no analytics, crash reporting, or telemetry.
 - Other apps on the phone can reach the local listener. The backend must authenticate every protected request.

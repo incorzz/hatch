@@ -14,7 +14,11 @@ object HatchRuntime {
   private var webViewPoolInstance: BusinessWebViewPool? = null
   private var shortcutsInstance: ProfileShortcuts? = null
 
-  fun init(context: Context, engineFactory: (Context) -> TunnelEngine) {
+  fun init(
+    context: Context,
+    onRefreshNetwork: () -> Unit = {},
+    engineFactory: (Context) -> TunnelEngine,
+  ) {
     val appContext = context.applicationContext
     if (webViewPoolInstance == null) {
       webViewPoolInstance = BusinessWebViewPool(appContext)
@@ -29,6 +33,7 @@ object HatchRuntime {
           realEngineFactory = engineFactory,
           webViewPool = webViewPoolInstance,
           shortcutSync = shortcutsInstance!!,
+          onRefreshNetwork = onRefreshNetwork,
         )
     }
   }

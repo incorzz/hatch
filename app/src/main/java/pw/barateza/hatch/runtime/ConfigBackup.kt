@@ -58,6 +58,7 @@ data class BackupEnvelopeInfo(
 data class BackupGlobalSettings(
   val lockTimeoutSeconds: Int = BusinessAuthState.DEFAULT_LOCK_TIMEOUT_SECONDS,
   val invalidateOnBiometricEnrollment: Boolean = true,
+  val backgroundKeepAliveEnabled: Boolean = false,
 )
 
 @Serializable
@@ -600,6 +601,7 @@ object ConfigBackupPlanner {
           lockTimeoutSeconds =
             BusinessLockPolicy.normalizeLockTimeoutSeconds(globalSettings.lockTimeoutSeconds),
           invalidateOnBiometricEnrollment = globalSettings.invalidateOnBiometricEnrollment,
+          backgroundKeepAliveEnabled = globalSettings.backgroundKeepAliveEnabled,
         ),
     )
   }
@@ -735,6 +737,7 @@ object ConfigBackupPlanner {
         lockTimeoutSeconds =
           BusinessLockPolicy.normalizeLockTimeoutSeconds(payload.globalSettings.lockTimeoutSeconds),
         invalidateOnBiometricEnrollment = payload.globalSettings.invalidateOnBiometricEnrollment,
+        backgroundKeepAliveEnabled = payload.globalSettings.backgroundKeepAliveEnabled,
       )
     val willApplyGlobalSettings = mode == BackupImportMode.REPLACE || existingProfiles.isEmpty()
     val nextActiveId =

@@ -314,4 +314,4 @@ https://incorzz.github.io/hatch/open/?lk_mobile_jump_to_browser=true#url=https%3
 ### 7.4 安全与窗口行为
 
 - **复用单配置独立窗口**：同一本地配置的桌面快捷方式与任意多条不同路径的外部跳链都会复用同一个 Android Recents 文档任务，不会堆积重复卡片，且严格锁定在该配置内（无工作区切换器和设置入口）。
-- **零信任外部目标**：外部链接永远不能让 Hatch 直连外域或篡改 SSH 配置，且依然完整受生物识别 ECDSA 登录、冷启动会话探活、`FLAG_SECURE` 和同源 WebView 隔离保护。
+- **零信任外部目标**：外部链接永远不能让 Hatch 直连外域或篡改 SSH 配置，且依然完整受生物识别 ECDSA 登录、冷启动会话探活和同源 WebView 隔离保护。

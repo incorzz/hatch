@@ -19,6 +19,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -71,8 +72,14 @@ class RealTunnelEngine(
 
   @Volatile private var liveSession: Session? = null
   @Volatile private var liveSocket: Socket? = null
+  @Volatile private var liveTraffic: PreconnectedSocketFactory? = null
   @Volatile private var liveConnectedAtNanos: Long? = null
+  @Volatile private var connectStartedAtNanos: Long? = null
+  @Volatile private var probeJob: Job? = null
+  @Volatile private var currentStaleEvent: CompletableDeferred<Unit>? = null
   @Volatile private var adaptiveDegraded: Boolean = false
+
+  private val retryWakeup = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
   init {
     engineScope.launch {
@@ -108,7 +115,11 @@ class RealTunnelEngine(
       oldSocket = liveSocket
       liveSession = null
       liveSocket = null
+      liveTraffic = null
       liveConnectedAtNanos = null
+      connectStartedAtNanos = null
+      probeJob?.cancel()
+      probeJob = null
 
       this.config = config
       adaptiveDegraded = false
@@ -166,7 +177,11 @@ class RealTunnelEngine(
       sessionStartNanos = liveConnectedAtNanos
       liveSession = null
       liveSocket = null
+      liveTraffic = null
       liveConnectedAtNanos = null
+      connectStartedAtNanos = null
+      probeJob?.cancel()
+      probeJob = null
 
       job?.cancel()
       job = null
@@ -220,7 +235,11 @@ class RealTunnelEngine(
       socket = liveSocket
       liveSession = null
       liveSocket = null
+      liveTraffic = null
       liveConnectedAtNanos = null
+      connectStartedAtNanos = null
+      probeJob?.cancel()
+      probeJob = null
       job?.cancel()
       job = null
       scope?.cancel()
@@ -233,6 +252,56 @@ class RealTunnelEngine(
       } finally {
         cleanupScope.cancel()
       }
+    }
+  }
+
+  override fun nudgeOnForeground(force: Boolean) {
+    val currentGen = generation
+    when (mutableState.value.phase) {
+      Phase.RETRYING -> {
+        log(currentGen, LogLevel.INFO, "Foreground resume: skipping retry backoff and reconnecting now")
+        retryWakeup.tryEmit(Unit)
+      }
+
+      Phase.CHECKING, Phase.CONNECTING -> {
+        val started = connectStartedAtNanos ?: return
+        val elapsedMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(0L)
+        if (force || elapsedMs >= STALE_CONNECT_ABORT_MS) {
+          signalStaleConnection(
+            expectedGeneration = currentGen,
+            socket = liveSocket,
+            reason = "Foreground resume: aborting stalled connect (${elapsedMs}ms); retrying immediately",
+          )
+        }
+      }
+
+      Phase.CONNECTED, Phase.DEGRADED -> {
+        val session = liveSession ?: return
+        val socket = liveSocket ?: return
+        val traffic = liveTraffic ?: return
+        val activeScope = scope ?: return
+        if (!force) {
+          val lastInbound = traffic.lastInboundAtNanos
+          if (lastInbound > 0L) {
+            val quietMs = ((System.nanoTime() - lastInbound) / 1_000_000L).coerceAtLeast(0L)
+            if (quietMs < RECENT_INBOUND_GRACE_MS) return
+          }
+        }
+        synchronized(stateLock) {
+          if (currentGen != generation || probeJob?.isActive == true) return
+          probeJob =
+            activeScope.launch {
+              runForegroundLivenessProbe(
+                expectedGeneration = currentGen,
+                session = session,
+                socket = socket,
+                traffic = traffic,
+              )
+            }
+        }
+      }
+
+      else -> Unit
     }
   }
 
@@ -339,6 +408,15 @@ class RealTunnelEngine(
             LogLevel.INFO,
             "Default network switched to ${outcome.status.label}; reconnecting immediately without consuming retry budget",
           )
+          continue
+        }
+
+        AttemptOutcome.StaleConnection -> {
+          attempt = 0
+          isSwitchProbe = false
+          pendingSwitchNanos = null
+          updateState(loopGeneration) { it.copy(attempt = 0) }
+          log(loopGeneration, LogLevel.INFO, "Stale SSH tunnel cleared; reconnecting immediately")
           continue
         }
 
@@ -491,6 +569,12 @@ class RealTunnelEngine(
                     "Default network switched to ${waitResult.status.label} during backoff; trying immediately",
                   )
                 }
+                RetryWaitResult.ForegroundWakeup -> {
+                  attempt = 0
+                  isSwitchProbe = false
+                  pendingSwitchNanos = null
+                  updateState(loopGeneration) { it.copy(attempt = 0) }
+                }
               }
             }
           }
@@ -511,52 +595,68 @@ class RealTunnelEngine(
     onStable: () -> Unit,
   ): AttemptOutcome {
     val networkEvent = CompletableDeferred<NetworkStatus>()
+    val staleEvent = CompletableDeferred<Unit>()
     var attemptFailure: Throwable? = null
+    currentStaleEvent = staleEvent
 
-    coroutineScope {
-      val attemptJob =
-        launch {
-          try {
-            updateState(loopGeneration) { it.copy(phase = Phase.CONNECTING) }
-            log(
-              loopGeneration,
-              LogLevel.INFO,
-              if (isSwitchProbe) {
-                "Connecting on new default network (${startingNetwork.label})..."
-              } else {
-                "Connecting (attempt $attempt${if (cfg.maxRetries > 0) "/${cfg.maxRetries}" else ", unlimited"})..."
-              },
-            )
+    try {
+      coroutineScope {
+        val attemptJob =
+          launch {
+            try {
+              updateState(loopGeneration) { it.copy(phase = Phase.CONNECTING) }
+              log(
+                loopGeneration,
+                LogLevel.INFO,
+                if (isSwitchProbe) {
+                  "Connecting on new default network (${startingNetwork.label})..."
+                } else {
+                  "Connecting (attempt $attempt${if (cfg.maxRetries > 0) "/${cfg.maxRetries}" else ", unlimited"})..."
+                },
+              )
 
-            connectAndServe(
-              connectGeneration = loopGeneration,
-              cfg = cfg,
-              pendingSwitchNanos = pendingSwitchNanos,
-              history = history,
-              onConnected = onConnected,
-              onStable = onStable,
-            )
-          } catch (cancellation: CancellationException) {
-            throw cancellation
-          } catch (failure: Throwable) {
-            attemptFailure = failure
-          }
-        }
-
-      val watcherJob =
-        launch {
-          networkMonitor.status.collect { current ->
-            val shouldInterrupt =
-              !current.online || isDefaultNetworkReplacement(startingNetwork, current)
-            if (shouldInterrupt && networkEvent.complete(current)) {
-              abortLiveSocketAsync()
-              attemptJob.cancel(CancellationException("Default network changed"))
+              connectAndServe(
+                connectGeneration = loopGeneration,
+                cfg = cfg,
+                pendingSwitchNanos = pendingSwitchNanos,
+                history = history,
+                onConnected = onConnected,
+                onStable = onStable,
+              )
+            } catch (cancellation: CancellationException) {
+              throw cancellation
+            } catch (failure: Throwable) {
+              attemptFailure = failure
             }
           }
-        }
 
-      attemptJob.join()
-      watcherJob.cancel()
+        val watcherJob =
+          launch {
+            networkMonitor.status.collect { current ->
+              val shouldInterrupt =
+                !current.online || isDefaultNetworkReplacement(startingNetwork, current)
+              if (shouldInterrupt && networkEvent.complete(current)) {
+                abortLiveSocketAsync()
+                attemptJob.cancel(CancellationException("Default network changed"))
+              }
+            }
+          }
+
+        val staleWatcherJob =
+          launch {
+            staleEvent.await()
+            abortLiveSocketAsync()
+            attemptJob.cancel(CancellationException("Stale connection detected on foreground probe"))
+          }
+
+        attemptJob.join()
+        watcherJob.cancel()
+        staleWatcherJob.cancel()
+      }
+    } finally {
+      if (currentStaleEvent === staleEvent) {
+        currentStaleEvent = null
+      }
     }
 
     ensureCurrent(loopGeneration)
@@ -567,6 +667,9 @@ class RealTunnelEngine(
       } else {
         AttemptOutcome.NetworkSwitched(latest)
       }
+    }
+    if (staleEvent.isCompleted) {
+      return AttemptOutcome.StaleConnection
     }
     return AttemptOutcome.Failed(attemptFailure ?: IOException("SSH session ended unexpectedly"))
   }
@@ -634,6 +737,12 @@ class RealTunnelEngine(
               }
             }
           }
+        val waker =
+          launch {
+            retryWakeup.collect {
+              outcome.complete(RetryWaitResult.ForegroundWakeup)
+            }
+          }
         val timer =
           launch {
             var remaining = total
@@ -648,6 +757,7 @@ class RealTunnelEngine(
           }
         val decided = outcome.await()
         watcher.cancel()
+        waker.cancel()
         timer.cancel()
         decided
       }
@@ -671,12 +781,13 @@ class RealTunnelEngine(
     val endpoint = cfg.hostEndpoint
     var socket: Socket? = null
     var session: Session? = null
+    var traffic: PreconnectedSocketFactory? = null
     var connectedAtNanos: Long? = null
 
     try {
       val transportStartedNanos = System.nanoTime()
-      socket = openDirectSocket(endpoint, connectTimeoutMs)
-      liveSocket = socket
+      connectStartedAtNanos = transportStartedNanos
+      socket = openDirectSocket(connectGeneration, endpoint, connectTimeoutMs)
       ensureCurrent(connectGeneration)
 
       val transportMs = ((System.nanoTime() - transportStartedNanos) / 1_000_000L).coerceAtLeast(1L)
@@ -687,6 +798,8 @@ class RealTunnelEngine(
       )
 
       val socketFactory = PreconnectedSocketFactory(socket)
+      traffic = socketFactory
+      liveTraffic = socketFactory
       val jsch = JSch()
       var privateKeyBytes: ByteArray? = null
       var passphraseBytes: ByteArray? = null
@@ -773,6 +886,7 @@ class RealTunnelEngine(
       val boundPort = bindLocalForwardWithRetry(connectGeneration, newSession, cfg)
 
       connectedAtNanos = System.nanoTime()
+      connectStartedAtNanos = null
       val connectedAtMillis = System.currentTimeMillis()
       liveConnectedAtNanos = connectedAtNanos
       val switchReadyMs =
@@ -833,6 +947,8 @@ class RealTunnelEngine(
         log(connectGeneration, LogLevel.INFO, "Tunnel session ended after ${durationMs}ms")
       }
       liveConnectedAtNanos = null
+      connectStartedAtNanos = null
+      if (liveTraffic === traffic) liveTraffic = null
       closeResourcesBlocking(session, socket)
     }
   }
@@ -878,17 +994,104 @@ class RealTunnelEngine(
     throw lastError ?: LocalPortException("无法绑定本地端口 ${cfg.localPort}")
   }
 
-  private fun openDirectSocket(endpoint: HostEndpoint, timeoutMs: Long): Socket {
+  private fun openDirectSocket(
+    connectGeneration: Int,
+    endpoint: HostEndpoint,
+    timeoutMs: Long,
+  ): Socket {
     val socket = Socket()
+    socket.tcpNoDelay = true
+    socket.keepAlive = true
+    // Register liveSocket BEFORE blocking on connect() so stop()/retry()/network-switch can
+    // close it immediately instead of waiting out the full TCP connect timeout.
+    synchronized(stateLock) {
+      if (connectGeneration != generation) {
+        runCatching { socket.close() }
+        throw CancellationException("Tunnel engine generation $connectGeneration is no longer active")
+      }
+      liveSocket = socket
+    }
     try {
-      socket.tcpNoDelay = true
-      socket.keepAlive = true
       socket.connect(InetSocketAddress(endpoint.connectHost, endpoint.port), timeoutMs.toInt())
       socket.soTimeout = timeoutMs.toInt()
       return socket
     } catch (failure: Throwable) {
       runCatching { socket.close() }
       throw failure
+    }
+  }
+
+  private suspend fun runForegroundLivenessProbe(
+    expectedGeneration: Int,
+    session: Session,
+    socket: Socket,
+    traffic: PreconnectedSocketFactory,
+  ) {
+    if (expectedGeneration != generation) return
+    if (!session.isConnected || socket.isClosed) {
+      signalStaleConnection(expectedGeneration, socket, "Foreground probe: SSH session already closed")
+      return
+    }
+    val bytesBefore = traffic.bytesDown
+    val startedNanos = System.nanoTime()
+    val sendResult = CompletableDeferred<Throwable?>()
+    val sender =
+      cleanupScope.launch {
+        try {
+          session.sendKeepAliveMsg()
+          sendResult.complete(null)
+        } catch (t: Throwable) {
+          sendResult.complete(t)
+        }
+      }
+    try {
+      val deadlineNanos = startedNanos + FOREGROUND_PROBE_TIMEOUT_MS * 1_000_000L
+      while (expectedGeneration == generation && currentCoroutineContext().isActive) {
+        if (traffic.bytesDown > bytesBefore) {
+          val rttMs = ((System.nanoTime() - startedNanos) / 1_000_000L).coerceAtLeast(1L)
+          log(expectedGeneration, LogLevel.INFO, "Foreground liveness probe OK (${rttMs}ms)")
+          return
+        }
+        if (sendResult.isCompleted) {
+          val failure = sendResult.await()
+          if (failure != null) {
+            signalStaleConnection(
+              expectedGeneration,
+              socket,
+              "Foreground probe failed to send keepalive: ${detailOf(failure)}",
+            )
+            return
+          }
+        }
+        if (!session.isConnected || socket.isClosed) {
+          signalStaleConnection(expectedGeneration, socket, "Foreground probe: SSH session closed")
+          return
+        }
+        if (System.nanoTime() >= deadlineNanos) {
+          signalStaleConnection(
+            expectedGeneration,
+            socket,
+            "Foreground probe timed out after ${FOREGROUND_PROBE_TIMEOUT_MS}ms; reconnecting immediately",
+          )
+          return
+        }
+        delay(FOREGROUND_PROBE_POLL_MS)
+      }
+    } finally {
+      sender.cancel()
+    }
+  }
+
+  private fun signalStaleConnection(
+    expectedGeneration: Int,
+    socket: Socket?,
+    reason: String,
+  ) {
+    if (expectedGeneration != generation) return
+    log(expectedGeneration, LogLevel.WARN, reason)
+    currentStaleEvent?.complete(Unit)
+    if (socket != null) {
+      cleanupScope.launch { runCatching { socket.close() } }
     }
   }
 
@@ -1053,13 +1256,14 @@ class RealTunnelEngine(
 
   private fun closeResourcesAsync(session: Session?, socket: Socket?): Job =
     cleanupScope.launch {
-      runCatching { session?.disconnect() }
-      runCatching { socket?.close() }
+      closeResourcesBlocking(session, socket)
     }
 
   private fun closeResourcesBlocking(session: Session?, socket: Socket?) {
-    runCatching { session?.disconnect() }
+    // Close the underlying TCP socket FIRST so JSch's blocking reader/writer threads wake up in
+    // milliseconds instead of stalling session.disconnect() on a dead half-open socket.
     runCatching { socket?.close() }
+    runCatching { session?.disconnect() }
     if (liveSession === session) liveSession = null
     if (liveSocket === socket) liveSocket = null
   }
@@ -1101,6 +1305,7 @@ class RealTunnelEngine(
   private sealed interface AttemptOutcome {
     data object WentOffline : AttemptOutcome
     data class NetworkSwitched(val status: NetworkStatus) : AttemptOutcome
+    data object StaleConnection : AttemptOutcome
     data class Failed(val throwable: Throwable) : AttemptOutcome
   }
 
@@ -1108,6 +1313,7 @@ class RealTunnelEngine(
     data object Elapsed : RetryWaitResult
     data object Offline : RetryWaitResult
     data class NetworkSwitched(val status: NetworkStatus) : RetryWaitResult
+    data object ForegroundWakeup : RetryWaitResult
   }
 
   internal companion object {
@@ -1121,7 +1327,11 @@ class RealTunnelEngine(
     const val DEFAULT_CONNECT_TIMEOUT_MS = 15_000L
     const val DEGRADED_CONNECT_TIMEOUT_MS = 25_000L
     const val DEGRADED_KEEPALIVE_SECONDS = 10
-    const val CLEANUP_JOIN_TIMEOUT_MS = 10_000L
+    const val CLEANUP_JOIN_TIMEOUT_MS = 2_000L
+    const val FOREGROUND_PROBE_TIMEOUT_MS = 3_000L
+    const val FOREGROUND_PROBE_POLL_MS = 25L
+    const val RECENT_INBOUND_GRACE_MS = 2_000L
+    const val STALE_CONNECT_ABORT_MS = 3_000L
     val LOCAL_BIND_RETRY_DELAYS_MS = longArrayOf(50L, 100L, 200L)
 
     fun isDefaultNetworkReplacement(

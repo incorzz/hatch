@@ -65,54 +65,67 @@ fun LockScreen(
   onOpenSwitcher: (() -> Unit)? = null,
   onCloseShortcut: (() -> Unit)? = null,
 ) {
+  val waitingForUnlockedTunnel = auth.phase == AuthPhase.UNLOCKED && !tunnel.isLive
   val busy =
     auth.phase == AuthPhase.WAITING_FOR_TUNNEL ||
       auth.phase == AuthPhase.AUTHENTICATING ||
-      auth.phase == AuthPhase.AWAITING_BIOMETRIC
+      auth.phase == AuthPhase.AWAITING_BIOMETRIC ||
+      (waitingForUnlockedTunnel && tunnel.isBusy)
   val needsSettings =
     auth.phase == AuthPhase.NEEDS_KEY_SETUP ||
       auth.phase == AuthPhase.KEY_INVALIDATED ||
       auth.phase == AuthPhase.BIOMETRIC_UNAVAILABLE
 
   val title =
-    when (auth.phase) {
-      AuthPhase.WAITING_FOR_TUNNEL -> "正在建立隧道"
-      AuthPhase.AUTHENTICATING -> "正在登录"
-      AuthPhase.AWAITING_BIOMETRIC -> "验证身份"
-      AuthPhase.NEEDS_KEY_SETUP -> "需要设备密钥"
-      AuthPhase.KEY_INVALIDATED -> "密钥已失效"
-      AuthPhase.BIOMETRIC_UNAVAILABLE -> "生物识别不可用"
-      AuthPhase.IDLE -> "未连接"
+    when {
+      waitingForUnlockedTunnel && tunnel.isBusy -> "正在重连隧道"
+      waitingForUnlockedTunnel && tunnel.phase == Phase.ERROR -> "隧道连接失败"
+      waitingForUnlockedTunnel -> "未连接"
+      auth.phase == AuthPhase.WAITING_FOR_TUNNEL -> "正在建立隧道"
+      auth.phase == AuthPhase.AUTHENTICATING -> "正在登录"
+      auth.phase == AuthPhase.AWAITING_BIOMETRIC -> "验证身份"
+      auth.phase == AuthPhase.NEEDS_KEY_SETUP -> "需要设备密钥"
+      auth.phase == AuthPhase.KEY_INVALIDATED -> "密钥已失效"
+      auth.phase == AuthPhase.BIOMETRIC_UNAVAILABLE -> "生物识别不可用"
+      auth.phase == AuthPhase.IDLE -> "未连接"
       else -> "已锁定"
     }
 
   val subtitle =
     auth.message
-      ?: when (auth.phase) {
-        AuthPhase.WAITING_FOR_TUNNEL ->
+      ?: when {
+        waitingForUnlockedTunnel ->
+          when (tunnel.phase) {
+            Phase.WAITING_FOR_NETWORK -> "设备已离线，正在等待网络恢复…"
+            Phase.RETRYING -> "正在重连 SSH 隧道（第 ${tunnel.attempt} 次尝试）…"
+            Phase.ERROR -> tunnel.error?.let { "${it.title}\n${it.detail}" } ?: "SSH 隧道连接失败。请重试或检查设置。"
+            Phase.IDLE -> "隧道已断开。点按下方按钮重新连接。"
+            else -> "正在重连 SSH 隧道，恢复后将自动打开目标页面…"
+          }
+        auth.phase == AuthPhase.WAITING_FOR_TUNNEL ->
           when (tunnel.phase) {
             Phase.WAITING_FOR_NETWORK -> "设备已离线，正在等待网络恢复…"
             Phase.RETRYING -> "正在重连 SSH 隧道（第 ${tunnel.attempt} 次尝试）…"
             Phase.ERROR -> tunnel.error?.let { "${it.title}\n${it.detail}" } ?: "SSH 隧道连接失败。请重试或检查设置。"
             else -> "正在建立 SSH 隧道，连接后将请求登录质询…"
           }
-        AuthPhase.AUTHENTICATING -> "业务服务器正在验证登录质询的签名…"
-        AuthPhase.AWAITING_BIOMETRIC -> "请验证指纹或使用高安全级别的人脸解锁，为登录质询签名。"
-        AuthPhase.NEEDS_KEY_SETUP ->
+        auth.phase == AuthPhase.AUTHENTICATING -> "业务服务器正在验证登录质询的签名…"
+        auth.phase == AuthPhase.AWAITING_BIOMETRIC -> "请验证指纹或使用高安全级别的人脸解锁，为登录质询签名。"
+        auth.phase == AuthPhase.NEEDS_KEY_SETUP ->
           if (lockedToSingleProfile) {
             "尚未生成设备签名密钥。请打开 Hatch 主应用，在「全局安全与密钥」中生成密钥并将公钥注册到服务器。"
           } else {
             "请在「全局安全与密钥」中通过 Android Keystore 生成 ECDSA P-256 密钥，并将公钥注册到服务器。"
           }
-        AuthPhase.KEY_INVALIDATED ->
+        auth.phase == AuthPhase.KEY_INVALIDATED ->
           if (lockedToSingleProfile) {
             "此设备的生物识别信息已变更。请打开 Hatch 主应用重新生成设备密钥并更新服务器配置。"
           } else {
             "此设备的生物识别信息已变更。请在「全局安全与密钥」中重新生成密钥，并更新服务器配置。"
           }
-        AuthPhase.BIOMETRIC_UNAVAILABLE ->
+        auth.phase == AuthPhase.BIOMETRIC_UNAVAILABLE ->
           "签署登录质询需要设备支持强生物识别，并已录入指纹或人脸。"
-        AuthPhase.IDLE -> "隧道已断开。点按下方按钮重新连接并验证身份。"
+        auth.phase == AuthPhase.IDLE -> "隧道已断开。点按下方按钮重新连接并验证身份。"
         else -> "请通过生物识别验证以打开工作区。"
       }
 
@@ -328,8 +341,9 @@ fun LockScreen(
         Text(
           text =
             when {
+              waitingForUnlockedTunnel && busy -> "正在重连…"
               busy -> "正在验证…"
-              tunnel.phase == Phase.ERROR || tunnel.phase == Phase.IDLE -> "重新连接"
+              tunnel.phase == Phase.ERROR || tunnel.phase == Phase.IDLE || waitingForUnlockedTunnel -> "重新连接"
               else -> "使用生物识别解锁"
             },
           fontFamily = SignalKit.sans,

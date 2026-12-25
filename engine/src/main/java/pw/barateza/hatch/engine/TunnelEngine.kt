@@ -18,6 +18,12 @@ interface TunnelEngine {
 
   fun stop()
 
+  /**
+   * Probes live connections for stale/half-open sockets, wakes retrying tunnels immediately,
+   * or aborts a stalled background connect attempt when the app returns to foreground.
+   */
+  fun nudgeOnForeground(force: Boolean = false) {}
+
   /** Releases long-lived background scopes when a profile engine is permanently removed. */
   fun dispose() = stop()
 }

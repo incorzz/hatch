@@ -51,7 +51,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.SecureFlagPolicy
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -65,8 +64,8 @@ import pw.barateza.hatch.ui.identity.SignalKit
 import pw.barateza.hatch.ui.settings.fieldColors
 
 /**
- * Host composable for encrypted backup/restore dialogs. Always mounted under `FLAG_SECURE` in
- * `MainActivity` (never exposed inside locked shortcut tasks).
+ * Host composable for encrypted backup/restore dialogs. Always mounted in `MainActivity`
+ * (never exposed inside locked shortcut tasks).
  */
 @Composable
 fun ConfigBackupModalHost(
@@ -128,7 +127,6 @@ private fun ExportBackupDialog(
       DialogProperties(
         dismissOnBackPress = !state.busy,
         dismissOnClickOutside = !state.busy,
-        securePolicy = SecureFlagPolicy.SecureOn,
       ),
     shape = RoundedCornerShape(4.dp),
     containerColor = SignalKit.field,
@@ -275,7 +273,6 @@ private fun ImportUnlockDialog(
       DialogProperties(
         dismissOnBackPress = !state.busy,
         dismissOnClickOutside = !state.busy,
-        securePolicy = SecureFlagPolicy.SecureOn,
       ),
     shape = RoundedCornerShape(4.dp),
     containerColor = SignalKit.field,
@@ -408,7 +405,6 @@ private fun ImportPreviewDialog(
       DialogProperties(
         dismissOnBackPress = !state.busy,
         dismissOnClickOutside = !state.busy,
-        securePolicy = SecureFlagPolicy.SecureOn,
       ),
     shape = RoundedCornerShape(4.dp),
     containerColor = SignalKit.field,
@@ -542,7 +538,7 @@ private fun ImportPreviewDialog(
         if (summary.willApplyGlobalSettings) {
           Spacer(Modifier.height(8.dp))
           Text(
-            "同时恢复全局安全设置：新增生物识别使密钥失效（${if (summary.globalSettings.invalidateOnBiometricEnrollment) "开启" else "关闭"}）。",
+            "同时恢复全局安全设置：新增生物识别使密钥失效（${if (summary.globalSettings.invalidateOnBiometricEnrollment) "开启" else "关闭"}）、常驻前台保活（${if (summary.globalSettings.backgroundKeepAliveEnabled) "开启" else "关闭"}）。",
             color = SignalKit.muted,
             fontFamily = SignalKit.sans,
             fontSize = 11.sp,

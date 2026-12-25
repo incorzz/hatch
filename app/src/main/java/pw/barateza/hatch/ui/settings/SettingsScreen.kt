@@ -295,7 +295,7 @@ fun SettingsScreen(
         }
         ToggleRow(
           title = "显示明文",
-          subtitle = "显示私钥、口令或密码。打开设置时禁止截屏。",
+          subtitle = "显示私钥、口令或密码。",
           checked = showSecrets,
           onChange = { showSecrets = it },
         )

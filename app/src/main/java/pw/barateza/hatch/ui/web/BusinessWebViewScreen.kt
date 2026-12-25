@@ -89,6 +89,7 @@ fun BusinessWebViewScreen(
   activeCount: Int = 1,
   targetPath: String? = null,
   targetPathNonce: Long = 0L,
+  onProbeTunnel: (() -> Unit)? = null,
   onOpenSwitcher: (() -> Unit)? = null,
   onOpenSettings: (() -> Unit)? = null,
 ) {
@@ -153,15 +154,23 @@ fun BusinessWebViewScreen(
     }
   }
 
-  // If a transient ERR_CONNECTION_REFUSED occurs right as the tunnel comes up, retry once cleanly.
+  // If a transient connect/IO/timeout error hits while the tunnel appears live, immediately probe
+  // the SSH session (to catch zombie half-open sockets in ~3s instead of 30-45s) and retry once.
   LaunchedEffect(managed, loadError, ownsWebView, rendererCrashed, tunnelState.isLive) {
     val err = loadError ?: return@LaunchedEffect
     if (!ownsWebView || rendererCrashed || !tunnelState.isLive) return@LaunchedEffect
-    if (err.errorCode == WebViewClient.ERROR_CONNECT && autoRetriedErrorUrl != err.url) {
+    val isTransportError =
+      err.errorCode == WebViewClient.ERROR_CONNECT ||
+        err.errorCode == WebViewClient.ERROR_IO ||
+        err.errorCode == WebViewClient.ERROR_TIMEOUT
+    if (isTransportError && autoRetriedErrorUrl != err.url) {
       autoRetriedErrorUrl = err.url
-      delay(450L)
-      if (managed.mainFrameLoadError.value?.url == err.url && tunnelState.isLive) {
-        managed.loadAuthorizedUrl(err.url)
+      onProbeTunnel?.invoke()
+      if (err.errorCode == WebViewClient.ERROR_CONNECT || err.errorCode == WebViewClient.ERROR_IO) {
+        delay(450L)
+        if (managed.mainFrameLoadError.value?.url == err.url && tunnelState.isLive) {
+          managed.loadAuthorizedUrl(err.url)
+        }
       }
     }
   }

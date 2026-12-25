@@ -5,7 +5,6 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.pm.PackageManager
-import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.content.getSystemService
 import androidx.activity.compose.BackHandler
@@ -90,6 +89,7 @@ fun HatchRoot(
   val switcherOpen by controller.switcherOpen.collectAsStateWithLifecycle()
   val deviceKeyInfo by controller.deviceKeyInfo.collectAsStateWithLifecycle()
   val invalidateOnEnroll by controller.invalidateOnBiometricEnrollment.collectAsStateWithLifecycle()
+  val backgroundKeepAliveEnabled by controller.backgroundKeepAliveEnabled.collectAsStateWithLifecycle()
   val debugAuthSession by controller.debugAuthSession.collectAsStateWithLifecycle()
 
   val settingsOpen = settingsModal != SettingsModalState.Closed
@@ -244,15 +244,6 @@ fun HatchRoot(
     @Suppress("DEPRECATION")
     activity.window.statusBarColor = android.graphics.Color.TRANSPARENT
     activity.window.navigationBarDividerColor = android.graphics.Color.TRANSPARENT
-
-    // Protect all sensitive surfaces (settings, switcher, backup modals, and live business WebViews).
-    val requireSecure =
-      settingsOpen || switcherOpen || backupModalOpen || showBusinessPage || showDebugBusinessPage
-    if (requireSecure) {
-      activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-    } else {
-      activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-    }
   }
 
   val exportBackupLauncher =
@@ -282,12 +273,12 @@ fun HatchRoot(
       if (granted) controller.refreshForegroundNotification()
     }
   var askedNotifications by remember { mutableStateOf(false) }
-  val anyChecking = summaries.any { it.tunnel.phase == Phase.CHECKING }
-  LaunchedEffect(anyChecking, ui.isDemo) {
+  val anyActive = summaries.any { it.isTunnelActive }
+  LaunchedEffect(anyActive, ui.isDemo, backgroundKeepAliveEnabled) {
     val needsPermission =
       ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
         PackageManager.PERMISSION_GRANTED
-    if (!ui.isDemo && !askedNotifications && needsPermission && anyChecking) {
+    if (!ui.isDemo && backgroundKeepAliveEnabled && !askedNotifications && needsPermission && anyActive) {
       askedNotifications = true
       notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
@@ -358,6 +349,7 @@ fun HatchRoot(
           onBackAtRoot = { controller.hideBusinessView(session.profile.id) },
           onOpenSettings = { controller.openProfileEditor(session.profile.id) },
           onRetryTunnel = { controller.retryNow(session.profile.id) },
+          onProbeTunnel = { controller.probeTunnel(session.profile.id) },
           onDisconnect = { controller.disconnect(session.profile.id) },
           onLogout = { controller.logout(session.profile.id) },
           onSessionExpired = { userLoggedOut ->
@@ -498,6 +490,7 @@ fun HatchRoot(
             GlobalSecurityScreen(
               deviceKeyInfo = deviceKeyInfo,
               invalidateOnBiometricEnrollment = invalidateOnEnroll,
+              backgroundKeepAliveEnabled = backgroundKeepAliveEnabled,
               onGenerateDeviceKey = controller::generateOrRegenerateDeviceKey,
               onCopyDevicePublicKey = controller::copyDevicePublicKey,
               onUpdateSecuritySettings = controller::updateSecuritySettings,

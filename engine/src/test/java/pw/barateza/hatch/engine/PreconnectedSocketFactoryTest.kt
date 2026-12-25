@@ -14,7 +14,9 @@ class PreconnectedSocketFactoryTest {
     ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
       Socket(InetAddress.getLoopbackAddress(), server.localPort).use { client ->
         server.accept().use { peer ->
-          val factory = PreconnectedSocketFactory(client)
+          var clock = 100L
+          val factory = PreconnectedSocketFactory(client) { clock }
+          assertEquals(0L, factory.lastInboundAtNanos)
           val out = factory.getOutputStream(client)
           val input = factory.getInputStream(client)
 
@@ -32,11 +34,13 @@ class PreconnectedSocketFactoryTest {
           }
           assertEquals(outbound.size + 1, readTotal)
           assertEquals((outbound.size + 1).toLong(), factory.bytesUp)
+          assertEquals(0L, factory.lastInboundAtNanos)
 
           val inbound = "reply-payload".toByteArray(Charsets.UTF_8)
           peer.getOutputStream().write(inbound)
           peer.getOutputStream().flush()
 
+          clock = 555_000L
           val receivedByClient = ByteArray(inbound.size)
           var clientRead = 0
           while (clientRead < receivedByClient.size) {
@@ -46,6 +50,7 @@ class PreconnectedSocketFactoryTest {
           }
           assertArrayEquals(inbound, receivedByClient)
           assertEquals(inbound.size.toLong(), factory.bytesDown)
+          assertEquals(555_000L, factory.lastInboundAtNanos)
         }
       }
     }

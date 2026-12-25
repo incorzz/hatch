@@ -384,7 +384,7 @@ fun ProfileEditorScreen(
         }
         ToggleRow(
           title = "显示明文",
-          subtitle = "显示私钥、口令或密码。打开设置时禁止截屏。",
+          subtitle = "显示私钥、口令或密码。",
           checked = showSecrets,
           onChange = { showSecrets = it },
         )
@@ -810,9 +810,13 @@ fun ProfileEditorScreen(
 fun GlobalSecurityScreen(
   deviceKeyInfo: DeviceAuthKeyInfo?,
   invalidateOnBiometricEnrollment: Boolean,
+  backgroundKeepAliveEnabled: Boolean,
   onGenerateDeviceKey: () -> Unit,
   onCopyDevicePublicKey: () -> Unit,
-  onUpdateSecuritySettings: (invalidateOnBiometricEnrollment: Boolean) -> Unit,
+  onUpdateSecuritySettings: (
+    invalidateOnBiometricEnrollment: Boolean,
+    backgroundKeepAliveEnabled: Boolean,
+  ) -> Unit,
   onExportBackup: () -> Unit = {},
   onImportBackup: () -> Unit = {},
   onStartDebugAuthTest: (() -> Unit)? = null,
@@ -822,6 +826,9 @@ fun GlobalSecurityScreen(
   var confirmRegenerateKey by remember { mutableStateOf(false) }
   var draftInvalidateOnEnroll by remember(invalidateOnBiometricEnrollment) {
     mutableStateOf(invalidateOnBiometricEnrollment)
+  }
+  var draftBackgroundKeepAlive by remember(backgroundKeepAliveEnabled) {
+    mutableStateOf(backgroundKeepAliveEnabled)
   }
   val context = LocalContext.current
 
@@ -981,25 +988,38 @@ fun GlobalSecurityScreen(
         )
 
         Section("后台运行")
-        KeepAliveRow(
-          title = "常驻通知",
-          subtitle = "聚合显示活跃隧道状态，可直接断开全部连接。未授权时系统会隐藏前台通知。",
-          action = "允许",
-          onAction = { openNotificationSettings(context) },
-          actionDescription = "允许隧道通知",
+        ToggleRow(
+          title = "常驻前台保活",
+          subtitle =
+            if (draftBackgroundKeepAlive) {
+              "已开启：通过前台服务与唤醒锁在后台持续维持隧道，通知已设为静默折叠（不占状态栏图标）。"
+            } else {
+              "默认关闭：不挂常驻通知也不占唤醒锁，更省电；切回前台或打开页面时自动快速探活并恢复连接。"
+            },
+          checked = draftBackgroundKeepAlive,
+          onChange = { draftBackgroundKeepAlive = it },
         )
-        KeepAliveRow(
-          title = "电池优化",
-          subtitle = "允许 Hatch 不受电池用量限制，减少多条隧道在后台被系统挂起。",
-          action = "允许",
-          onAction = { requestIgnoreBatteryOptimizations(context) },
-          actionDescription = "允许不受限制地使用电池",
-        )
+        if (draftBackgroundKeepAlive) {
+          KeepAliveRow(
+            title = "常驻通知",
+            subtitle = "聚合显示活跃隧道状态（含重连状态），可直接断开全部连接。未授权时系统会隐藏前台通知。",
+            action = "允许",
+            onAction = { openNotificationSettings(context) },
+            actionDescription = "允许隧道通知",
+          )
+          KeepAliveRow(
+            title = "电池优化",
+            subtitle = "允许 Hatch 不受电池用量限制，减少多条隧道在后台被系统挂起。",
+            action = "允许",
+            onAction = { requestIgnoreBatteryOptimizations(context) },
+            actionDescription = "允许不受限制地使用电池",
+          )
+        }
 
         Spacer(Modifier.height(26.dp))
         Button(
           onClick = {
-            onUpdateSecuritySettings(draftInvalidateOnEnroll)
+            onUpdateSecuritySettings(draftInvalidateOnEnroll, draftBackgroundKeepAlive)
             onClose()
           },
           modifier = Modifier.fillMaxWidth().height(54.dp),
@@ -1047,7 +1067,7 @@ fun GlobalSecurityScreen(
           Button(
             onClick = {
               confirmRegenerateKey = false
-              onUpdateSecuritySettings(draftInvalidateOnEnroll)
+              onUpdateSecuritySettings(draftInvalidateOnEnroll, draftBackgroundKeepAlive)
               onGenerateDeviceKey()
             },
             shape = RoundedCornerShape(0.dp),

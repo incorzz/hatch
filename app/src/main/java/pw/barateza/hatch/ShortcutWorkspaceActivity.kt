@@ -5,7 +5,6 @@ import android.app.ActivityManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
-import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -55,7 +54,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import pw.barateza.hatch.auth.AuthPhase
-import pw.barateza.hatch.model.Phase
 import pw.barateza.hatch.runtime.HatchRuntime
 import pw.barateza.hatch.shortcut.ShortcutRoute
 import pw.barateza.hatch.shortcut.TargetPathParseResult
@@ -75,8 +73,8 @@ import pw.barateza.hatch.ui.web.WebViewLoadGatePolicy
  * - Never renders the workspace switcher, global settings, profile editor, or SIGNAL multi-profile
  *   dashboard, so users entering via a shortcut cannot navigate to any other profile or page.
  * - Starts and authenticates ONLY [lockedProfileId] without auto-connecting unrelated profiles.
- * - Enforces full biometric ECDSA login, per-profile WebView Multi-Profile isolation, exact origin
- *   pinning, and `FLAG_SECURE` on business content.
+ * - Enforces full biometric ECDSA login, per-profile WebView Multi-Profile isolation, and exact
+ *   origin pinning.
  */
 class ShortcutWorkspaceActivity : FragmentActivity() {
   private var lockedProfileId: String? = null
@@ -163,7 +161,7 @@ private fun ShortcutWorkspaceRoot(
   val rootView = LocalView.current
 
   if (lockedProfileId == null || invalidTargetPath) {
-    SideEffect { configureSystemBars(activity, rootView, requireSecure = false) }
+    SideEffect { configureSystemBars(activity, rootView) }
     HatchTheme(darkTheme = true) {
       ShortcutUnavailableScreen(
         title = if (invalidTargetPath) "链接路径无效" else "快捷方式无效",
@@ -182,6 +180,7 @@ private fun ShortcutWorkspaceRoot(
   val sessionFlow = remember(lockedProfileId) { controller.sessionFlow(lockedProfileId) }
   val session by sessionFlow.collectAsStateWithLifecycle(initialValue = null)
   val profiles by controller.profiles.collectAsStateWithLifecycle()
+  val backgroundKeepAliveEnabled by controller.backgroundKeepAliveEnabled.collectAsStateWithLifecycle()
   val retainedIds by HatchRuntime.webViewPool.retainedIds.collectAsStateWithLifecycle()
   val profileExists = remember(profiles, lockedProfileId) { profiles.any { it.id == lockedProfileId } }
 
@@ -238,11 +237,12 @@ private fun ShortcutWorkspaceRoot(
       if (granted) controller.refreshForegroundNotification()
     }
   var askedNotifications by remember { mutableStateOf(false) }
-  LaunchedEffect(session?.tunnel?.phase) {
+  val tunnelActive = session?.tunnel?.let { it.isLive || it.isBusy } == true
+  LaunchedEffect(tunnelActive, backgroundKeepAliveEnabled) {
     val needsPermission =
       ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) !=
         PackageManager.PERMISSION_GRANTED
-    if (!askedNotifications && needsPermission && session?.tunnel?.phase == Phase.CHECKING) {
+    if (backgroundKeepAliveEnabled && !askedNotifications && needsPermission && tunnelActive) {
       askedNotifications = true
       notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
@@ -272,7 +272,7 @@ private fun ShortcutWorkspaceRoot(
       )
 
   SideEffect {
-    configureSystemBars(activity, rootView, requireSecure = showBusinessPage)
+    configureSystemBars(activity, rootView)
   }
 
   HatchTheme(darkTheme = true) {
@@ -309,6 +309,7 @@ private fun ShortcutWorkspaceRoot(
             onOpenSettings = null,
             onBackAtRoot = onMinimizeToHome,
             onRetryTunnel = { controller.retryNow(lockedProfileId) },
+            onProbeTunnel = { controller.probeTunnel(lockedProfileId) },
             onDisconnect = { controller.disconnect(lockedProfileId) },
             onLogout = {
               controller.logout(lockedProfileId)
@@ -361,7 +362,6 @@ private fun ShortcutWorkspaceRoot(
 private fun configureSystemBars(
   activity: FragmentActivity,
   rootView: android.view.View,
-  requireSecure: Boolean,
 ) {
   val bars = WindowCompat.getInsetsController(activity.window, rootView)
   bars.isAppearanceLightStatusBars = false
@@ -373,11 +373,6 @@ private fun configureSystemBars(
   @Suppress("DEPRECATION")
   activity.window.statusBarColor = android.graphics.Color.TRANSPARENT
   activity.window.navigationBarDividerColor = android.graphics.Color.TRANSPARENT
-  if (requireSecure) {
-    activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-  } else {
-    activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-  }
 }
 
 @Composable

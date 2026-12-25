@@ -22,8 +22,8 @@ android {
         applicationId = "io.github.h46incon.hatch"
         minSdk = 36
         targetSdk = 37
-        versionCode = 11
-        versionName = "0.4.5"
+        versionCode = 13
+        versionName = "0.4.7"
     }
 
     signingConfigs {

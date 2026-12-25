@@ -508,6 +508,24 @@ class ConfigBackupTest {
     val legacyPlan =
       ConfigBackupPlanner.planImport(legacyPayload, emptyList(), emptyMap(), BackupImportMode.REPLACE)
     assertEquals(300, legacyPlan.entries.single().profile.lockTimeoutSeconds)
+    assertFalse(legacyPlan.globalSettings.backgroundKeepAliveEnabled)
+
+    val keepAlivePayload =
+      ConfigBackupPlanner.buildPayload(
+        profiles = emptyList(),
+        activeProfileId = null,
+        hostKeys = emptyMap(),
+        globalSettings =
+          BackupGlobalSettings(
+            invalidateOnBiometricEnrollment = true,
+            backgroundKeepAliveEnabled = true,
+          ),
+        appVersion = "0.4.6",
+        exportedAtMillis = 1_766_588_400_000L,
+      )
+    val keepAlivePlan =
+      ConfigBackupPlanner.planImport(keepAlivePayload, emptyList(), emptyMap(), BackupImportMode.REPLACE)
+    assertTrue(keepAlivePlan.globalSettings.backgroundKeepAliveEnabled)
   }
 
   private fun assertBackupError(expected: BackupErrorKind, block: () -> Unit) {

@@ -99,6 +99,15 @@ class SettingsStore(context: Context) {
       }
     set(value) = profilePrefs.edit { putBoolean("invalidateOnBiometricEnrollment", value) }
 
+  /**
+   * Whether to keep active SSH tunnels alive in the background using a persistent foreground
+   * service notification and partial wake lock. Disabled by default so Hatch stays silent and
+   * battery-friendly, reconnecting/probing swiftly on foreground return instead.
+   */
+  var backgroundKeepAliveEnabled: Boolean
+    get() = profilePrefs.getBoolean(KEY_BACKGROUND_KEEP_ALIVE, false)
+    set(value) = profilePrefs.edit { putBoolean(KEY_BACKGROUND_KEEP_ALIVE, value) }
+
   private class SharedPreferencesPlainStore(
     private val prefs: SharedPreferences,
   ) : PlainKeyValueStore {
@@ -122,9 +131,16 @@ class SettingsStore(context: Context) {
     override fun remove(key: String) = store.remove(key)
   }
 
-  private companion object {
-    const val LEGACY_PREFS_NAME = "hatch.settings.v1"
-    const val PROFILES_PREFS_NAME = "hatch.profiles.v1"
-    const val SECRETS_PREFS_NAME = "hatch.secrets.v1"
+  companion object {
+    private const val LEGACY_PREFS_NAME = "hatch.settings.v1"
+    private const val PROFILES_PREFS_NAME = "hatch.profiles.v1"
+    private const val SECRETS_PREFS_NAME = "hatch.secrets.v1"
+    private const val KEY_BACKGROUND_KEEP_ALIVE = "backgroundKeepAliveEnabled"
+
+    /** Lightweight read for `TunnelService` without initializing Keystore/secrets. */
+    fun isBackgroundKeepAliveEnabled(context: Context): Boolean =
+      context.applicationContext
+        .getSharedPreferences(PROFILES_PREFS_NAME, Context.MODE_PRIVATE)
+        .getBoolean(KEY_BACKGROUND_KEEP_ALIVE, false)
   }
 }

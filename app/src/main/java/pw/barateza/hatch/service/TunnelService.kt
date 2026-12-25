@@ -17,6 +17,7 @@ import pw.barateza.hatch.BuildConfig
 import pw.barateza.hatch.MainActivity
 import pw.barateza.hatch.R
 import pw.barateza.hatch.runtime.HatchRuntime
+import pw.barateza.hatch.runtime.SettingsStore
 
 /** Summary of a single active tunnel used to render the aggregated foreground notification. */
 data class ActiveTunnelNotice(
@@ -24,6 +25,7 @@ data class ActiveTunnelNotice(
   val displayName: String,
   val localPort: Int,
   val forwardLabel: String,
+  val isLive: Boolean = true,
 )
 
 internal data class AggregatedNotificationContent(
@@ -45,20 +47,36 @@ internal object TunnelServiceNotificationFormatter {
     }
     if (activeTunnels.size == 1) {
       val single = activeTunnels.first()
-      return AggregatedNotificationContent(
-        title = "Hatch · ${single.displayName}",
-        text = "本地转发地址 127.0.0.1:${single.localPort}",
-        subText = single.forwardLabel,
-        stopActionLabel = "断开连接",
-      )
+      return if (single.isLive) {
+        AggregatedNotificationContent(
+          title = "Hatch · ${single.displayName}",
+          text = "本地转发地址 127.0.0.1:${single.localPort}",
+          subText = single.forwardLabel,
+          stopActionLabel = "断开连接",
+        )
+      } else {
+        AggregatedNotificationContent(
+          title = "Hatch · ${single.displayName}（重连中）",
+          text = "正在恢复 127.0.0.1:${single.localPort}",
+          subText = single.forwardLabel,
+          stopActionLabel = "断开连接",
+        )
+      }
     }
     val preview =
       activeTunnels
         .take(3)
         .joinToString(" · ") { "${it.displayName}(:${it.localPort})" }
     val suffix = if (activeTunnels.size > 3) " 等" else ""
+    val reconnectingCount = activeTunnels.count { !it.isLive }
+    val title =
+      when {
+        reconnectingCount == 0 -> "Hatch · ${activeTunnels.size} 条隧道运行中"
+        reconnectingCount == activeTunnels.size -> "Hatch · ${activeTunnels.size} 条隧道重连中"
+        else -> "Hatch · ${activeTunnels.size} 条隧道（${reconnectingCount} 条重连中）"
+      }
     return AggregatedNotificationContent(
-      title = "Hatch · ${activeTunnels.size} 条隧道运行中",
+      title = title,
       text = preview + suffix,
       subText = "共 ${activeTunnels.size} 条本地端口转发",
       stopActionLabel = "全部断开",
@@ -87,24 +105,30 @@ class TunnelService : Service() {
     super.onCreate()
     val manager = getSystemService(NotificationManager::class.java)
     manager.deleteNotificationChannel("hatch.tunnel")
+    manager.deleteNotificationChannel("hatch.tunnel.v2")
     manager.createNotificationChannel(
-      NotificationChannel(CHANNEL_ID, "SSH 隧道", NotificationManager.IMPORTANCE_DEFAULT).apply {
-        description = "显示 Hatch 隧道运行状态，可直接断开连接"
+      NotificationChannel(CHANNEL_ID, "后台隧道保活", NotificationManager.IMPORTANCE_MIN).apply {
+        description = "开启常驻前台保活时显示隧道状态，状态栏不显示图标"
         setShowBadge(false)
         setSound(null, null)
         enableVibration(false)
-        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        lockscreenVisibility = Notification.VISIBILITY_PRIVATE
       },
     )
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     val desired = prefs.getBoolean(KEY_DESIRED, false)
-    when (decideStartAction(intent?.action, desired)) {
+    val keepAliveEnabled = SettingsStore.isBackgroundKeepAliveEnabled(this)
+    when (decideStartAction(intent?.action, desired, keepAliveEnabled)) {
       StartDecision.STOP -> {
-        if (intent?.action == ACTION_STOP) {
+        if (intent?.action == ACTION_STOP || !keepAliveEnabled) {
           prefs.edit { putBoolean(KEY_DESIRED, false) }
+        }
+        if (intent?.action == ACTION_STOP) {
           HatchRuntime.peek()?.stopAllTunnelsFromService()
+          ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        } else {
           ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
         releaseWakeLock()
@@ -201,9 +225,9 @@ class TunnelService : Service() {
       .setOnlyAlertOnce(true)
       .setShowWhen(false)
       .setSilent(true)
-      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+      .setPriority(NotificationCompat.PRIORITY_MIN)
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
       .setCategory(NotificationCompat.CATEGORY_SERVICE)
-      .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
       .addAction(0, content.stopActionLabel, stop)
       .build()
   }
@@ -245,7 +269,7 @@ class TunnelService : Service() {
     const val EXTRA_TEXT = "text"
     const val EXTRA_SUBTEXT = "subText"
     const val EXTRA_STOP_LABEL = "stopLabel"
-    private const val CHANNEL_ID = "hatch.tunnel.v2"
+    private const val CHANNEL_ID = "hatch.tunnel.v3"
     private const val NOTIFICATION_ID = 41
     private const val PREFS_NAME = "hatch.service"
     private const val KEY_DESIRED = "desired"
@@ -273,9 +297,14 @@ class TunnelService : Service() {
         .putExtra(EXTRA_STOP_LABEL, content.stopActionLabel)
     }
 
-    internal fun decideStartAction(action: String?, desired: Boolean): StartDecision =
+    internal fun decideStartAction(
+      action: String?,
+      desired: Boolean,
+      keepAliveEnabled: Boolean = true,
+    ): StartDecision =
       when {
         action == ACTION_STOP -> StartDecision.STOP
+        !keepAliveEnabled -> StartDecision.STOP
         action == ACTION_START -> StartDecision.START_EXPLICIT
         action == null && desired -> StartDecision.RESTART_STICKY
         else -> StartDecision.STOP

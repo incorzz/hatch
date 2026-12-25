@@ -27,6 +27,12 @@ data class NetworkStatus(
 /** Abstraction for observing connectivity changes (implemented by [NetworkMonitor] and test doubles). */
 interface NetworkObserver {
   val status: StateFlow<NetworkStatus>
+
+  /**
+   * Re-reads the active default network synchronously from the OS (e.g. after returning from
+   * background / Android Cached App Freezer) without disturbing an unchanged network handle.
+   */
+  fun refresh() {}
 }
 
 /**
@@ -232,6 +238,26 @@ class NetworkMonitor(context: Context) : NetworkObserver {
       // never permanently blocked by connectivity monitoring failing.
       mutableStatus.value = NetworkStatus(online = true, label = "unknown", generation = 1L)
     }
+  }
+
+  override fun refresh() {
+    val manager = connectivityManager ?: return
+    val updated =
+      try {
+        val network = manager.activeNetwork
+        val capabilities = network?.let { manager.getNetworkCapabilities(it) }
+        val hasInternet =
+          capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        if (network != null && capabilities != null && hasInternet) {
+          val label = transportLabel(capabilities)
+          tracker.onAvailable(network.networkHandle, true, label)
+        } else {
+          tracker.onUnavailable()
+        }
+      } catch (_: Exception) {
+        return
+      }
+    mutableStatus.value = updated
   }
 
   private fun seedInitialStatus(): NetworkStatus {
