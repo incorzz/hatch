@@ -13,9 +13,11 @@ import java.util.concurrent.Executors
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import pw.barateza.hatch.model.BusinessStartPath
 
 class BusinessAuthClientTest {
 
@@ -207,6 +209,141 @@ class BusinessAuthClientTest {
     // Offline / unreachable server logout must return false without throwing.
     val offlineClient = HttpBusinessAuthClient()
     assertFalse(offlineClient.logout("http://127.0.0.1:${server.localPort}", "hatch_session=tok123"))
+  }
+
+  @Test
+  fun probeSessionHandlesValidRedirectsExpiredOffOriginAndErrors() = runBlocking {
+    val server = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
+    val executor = Executors.newCachedThreadPool()
+    executor.execute {
+      while (!server.isClosed) {
+        val sock = runCatching { server.accept() }.getOrNull() ?: break
+        executor.execute {
+          sock.use { conn ->
+            val input = BufferedInputStream(conn.getInputStream())
+            val reqLine = readLine(input) ?: return@use
+            val path = reqLine.split(' ').getOrNull(1) ?: return@use
+            var cookie = ""
+            while (true) {
+              val h = readLine(input) ?: return@use
+              if (h.isEmpty()) break
+              if (h.startsWith("Cookie:", ignoreCase = true)) {
+                cookie = h.substringAfter(':').trim()
+              }
+            }
+
+            when {
+              cookie == "sess=ok" && path == "/" ->
+                reply(
+                  conn,
+                  200,
+                  "ok",
+                  listOf("Set-Cookie: sess=ok-refreshed; Path=/; HttpOnly; SameSite=Lax"),
+                )
+
+              cookie == "sess=ok" && path == "/admin/home" ->
+                reply(conn, 200, "admin ok")
+
+              cookie == "sess=ok" && path == "/admin/expired" ->
+                reply(conn, 302, "", listOf("Location: /auth/login"))
+
+              cookie == "sess=redirect-ok" && path == "/" ->
+                reply(conn, 302, "", listOf("Location: /dashboard"))
+              cookie == "sess=redirect-ok" && path == "/dashboard" ->
+                reply(conn, 200, "dashboard")
+
+              cookie == "sess=redirect-login" && path == "/" ->
+                reply(conn, 302, "", listOf("Location: /auth/login"))
+
+              cookie == "sess=redirect-chain-logout" && path == "/" ->
+                reply(conn, 302, "", listOf("Location: /app"))
+              cookie == "sess=redirect-chain-logout" && path == "/app" ->
+                reply(conn, 302, "", listOf("Location: /auth/logged-out/"))
+
+              cookie == "sess=unauthorized" ->
+                reply(conn, 401, """{"message":"expired"}""")
+
+              cookie == "sess=off-origin" ->
+                reply(conn, 302, "", listOf("Location: https://evil.example.com/"))
+
+              cookie == "sess=loop" ->
+                reply(conn, 302, "", listOf("Location: /loop"))
+
+              cookie == "sess=error" ->
+                reply(conn, 502, "bad gateway")
+
+              else ->
+                reply(conn, 302, "", listOf("Location: /auth/login"))
+            }
+          }
+        }
+      }
+    }
+
+    val origin = "http://127.0.0.1:${server.localPort}"
+    val client = HttpBusinessAuthClient()
+    try {
+      val ok = client.probeSession(origin, "sess=ok")
+      assertTrue(ok is SessionProbeResult.Valid)
+      assertEquals(1, (ok as SessionProbeResult.Valid).setCookieHeaders.size)
+
+      // Custom startPath probes the requested subpath (stripping client-only #fragment).
+      assertTrue(client.probeSession(origin, "sess=ok", "/admin/home#overview") is SessionProbeResult.Valid)
+      assertEquals(
+        SessionProbeResult.Expired(302),
+        client.probeSession(origin, "sess=ok", "/admin/expired"),
+      )
+
+      assertTrue(client.probeSession(origin, "sess=redirect-ok") is SessionProbeResult.Valid)
+
+      val loginRedir = client.probeSession(origin, "sess=redirect-login")
+      assertEquals(SessionProbeResult.Expired(302), loginRedir)
+
+      val chainLogout = client.probeSession(origin, "sess=redirect-chain-logout")
+      assertEquals(SessionProbeResult.Expired(302), chainLogout)
+
+      val unauth = client.probeSession(origin, "sess=unauthorized")
+      assertEquals(SessionProbeResult.Expired(401), unauth)
+
+      // Off-origin redirects must fail closed as Expired without following external hosts.
+      val offOrigin = client.probeSession(origin, "sess=off-origin")
+      assertEquals(SessionProbeResult.Expired(302), offOrigin)
+
+      assertTrue(client.probeSession(origin, "sess=loop") is SessionProbeResult.Error)
+      assertTrue(client.probeSession(origin, "sess=error") is SessionProbeResult.Error)
+      assertEquals(SessionProbeResult.Expired(401), client.probeSession(origin, "   "))
+      assertTrue(client.probeSession("https://example.com", "sess=ok") is SessionProbeResult.Error)
+    } finally {
+      server.close()
+      executor.shutdownNow()
+    }
+
+    // Unreachable loopback port must surface as Error rather than throwing.
+    assertTrue(client.probeSession(origin, "sess=ok") is SessionProbeResult.Error)
+  }
+
+  @Test
+  fun startPathNormalizesRelativePathsAndRejectsOriginEscapes() {
+    assertEquals("/", BusinessStartPath.normalizeOrNull(""))
+    assertEquals("/", BusinessStartPath.normalizeOrNull("   "))
+    assertEquals("/dashboard", BusinessStartPath.normalizeOrNull("dashboard"))
+    assertEquals("/app/home?tab=1#top", BusinessStartPath.normalizeOrNull("/app/home?tab=1#top"))
+    assertEquals("/foo:bar", BusinessStartPath.normalizeOrNull("/foo:bar"))
+    assertEquals("/app/home?tab=1", BusinessStartPath.httpRequestTarget("/app/home?tab=1#top"))
+
+    assertNull(BusinessStartPath.normalizeOrNull("https://evil.example.com/"))
+    assertNull(BusinessStartPath.normalizeOrNull("//evil.example.com/x"))
+    assertNull(BusinessStartPath.normalizeOrNull("///evil.example.com"))
+    assertNull(BusinessStartPath.normalizeOrNull("javascript:alert(1)"))
+    assertNull(BusinessStartPath.normalizeOrNull("file:///etc/passwd"))
+    assertNull(BusinessStartPath.normalizeOrNull("/bad\\path"))
+    assertNull(BusinessStartPath.normalizeOrNull("/bad path"))
+    assertNull(BusinessStartPath.normalizeOrNull("/auth/login"))
+    assertNull(BusinessStartPath.normalizeOrNull("/auth/login?next=/"))
+    assertNull(BusinessStartPath.normalizeOrNull("/auth/logged-out/"))
+    assertNull(BusinessStartPath.normalizeOrNull("/" + "a".repeat(BusinessStartPath.MAX_LENGTH + 1)))
+
+    assertEquals("/", BusinessStartPath.sanitize("https://evil.example.com/"))
   }
 
   private fun readLine(input: BufferedInputStream): String? {

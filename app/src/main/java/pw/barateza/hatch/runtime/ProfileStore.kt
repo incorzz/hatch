@@ -4,6 +4,8 @@ import java.util.UUID
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import pw.barateza.hatch.auth.BusinessLockPolicy
+import pw.barateza.hatch.model.BusinessStartPath
 import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.SshAuthMode
 import pw.barateza.hatch.model.TunnelConfig
@@ -107,6 +109,10 @@ internal data class ProfileStorageRecord(
   val keepAliveSeconds: Int = 15,
   val adaptive: Boolean = true,
   val userDisconnected: Boolean = true,
+  val lockTimeoutSeconds: Int = TunnelProfile.DEFAULT_LOCK_TIMEOUT_SECONDS,
+  val autoConnectOnColdStart: Boolean = true,
+  val allowColdStartSessionResume: Boolean = true,
+  val startPath: String = BusinessStartPath.DEFAULT,
 ) {
   fun toBaseProfile(): TunnelProfile =
     TunnelProfile(
@@ -130,6 +136,10 @@ internal data class ProfileStorageRecord(
           demoMode = false,
         ),
       userDisconnected = userDisconnected,
+      lockTimeoutSeconds = BusinessLockPolicy.normalizeLockTimeoutSeconds(lockTimeoutSeconds),
+      autoConnectOnColdStart = autoConnectOnColdStart,
+      allowColdStartSessionResume = allowColdStartSessionResume,
+      startPath = BusinessStartPath.sanitize(startPath),
     )
 
   companion object {
@@ -151,6 +161,10 @@ internal data class ProfileStorageRecord(
         keepAliveSeconds = profile.config.keepAliveSeconds,
         adaptive = profile.config.adaptive,
         userDisconnected = profile.userDisconnected,
+        lockTimeoutSeconds = BusinessLockPolicy.normalizeLockTimeoutSeconds(profile.lockTimeoutSeconds),
+        autoConnectOnColdStart = profile.autoConnectOnColdStart,
+        allowColdStartSessionResume = profile.allowColdStartSessionResume,
+        startPath = BusinessStartPath.sanitize(profile.startPath),
       )
   }
 }
@@ -226,6 +240,14 @@ class ProfileRepository(
               demoMode = false,
             ),
           userDisconnected = legacyPrefs.getBoolean("userDisconnected", true),
+          lockTimeoutSeconds =
+            if (legacyPrefs.contains("lockTimeoutSeconds")) {
+              BusinessLockPolicy.normalizeLockTimeoutSeconds(
+                legacyPrefs.getInt("lockTimeoutSeconds", TunnelProfile.DEFAULT_LOCK_TIMEOUT_SECONDS),
+              )
+            } else {
+              TunnelProfile.DEFAULT_LOCK_TIMEOUT_SECONDS
+            },
         )
       writeSecrets(id, migrated.config)
       writeDocument(
@@ -340,6 +362,8 @@ class ProfileRepository(
           id = profile.id.trim().ifEmpty { idGenerator() },
           name = profile.name.trim(),
           config = profile.config.copy(demoMode = false),
+          lockTimeoutSeconds = BusinessLockPolicy.normalizeLockTimeoutSeconds(profile.lockTimeoutSeconds),
+          startPath = BusinessStartPath.sanitize(profile.startPath),
         )
       val existingIndex = doc.profiles.indexOfFirst { it.id == sanitized.id }
       val isNew = existingIndex < 0
@@ -426,6 +450,8 @@ class ProfileRepository(
             name = raw.name.trim(),
             config = raw.config.copy(demoMode = false),
             userDisconnected = true,
+            lockTimeoutSeconds = BusinessLockPolicy.normalizeLockTimeoutSeconds(raw.lockTimeoutSeconds),
+            startPath = BusinessStartPath.sanitize(raw.startPath),
           )
         }
 
@@ -468,6 +494,8 @@ class ProfileRepository(
             name = raw.name.trim(),
             config = raw.config.copy(demoMode = false),
             userDisconnected = true,
+            lockTimeoutSeconds = BusinessLockPolicy.normalizeLockTimeoutSeconds(raw.lockTimeoutSeconds),
+            startPath = BusinessStartPath.sanitize(raw.startPath),
           )
         }
 

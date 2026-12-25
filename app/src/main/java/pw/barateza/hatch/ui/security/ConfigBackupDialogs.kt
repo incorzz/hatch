@@ -55,6 +55,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import pw.barateza.hatch.auth.BusinessLockPolicy
 import pw.barateza.hatch.model.SshAuthMode
 import pw.barateza.hatch.runtime.BackupImportMode
 import pw.barateza.hatch.runtime.BackupImportPreviewItem
@@ -541,7 +542,7 @@ private fun ImportPreviewDialog(
         if (summary.willApplyGlobalSettings) {
           Spacer(Modifier.height(8.dp))
           Text(
-            "同时恢复全局锁定设置：后台锁定 ${summary.globalSettings.lockTimeoutSeconds} 秒。",
+            "同时恢复全局安全设置：新增生物识别使密钥失效（${if (summary.globalSettings.invalidateOnBiometricEnrollment) "开启" else "关闭"}）。",
             color = SignalKit.muted,
             fontFamily = SignalKit.sans,
             fontSize = 11.sp,
@@ -686,7 +687,7 @@ private fun PreviewProfileRow(item: BackupImportPreviewItem) {
       )
       Spacer(Modifier.width(8.dp))
       Text(
-        if (item.authMode == SshAuthMode.PASSWORD) "密码" else "私钥",
+        "${if (item.authMode == SshAuthMode.PASSWORD) "密码" else "私钥"} · 锁定 ${BusinessLockPolicy.formatLockTimeoutShortLabel(item.lockTimeoutSeconds)}",
         color = SignalKit.muted,
         fontFamily = SignalKit.sans,
         fontSize = 10.5.sp,

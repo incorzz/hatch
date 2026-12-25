@@ -416,6 +416,89 @@ class ConfigBackupTest {
     assertEquals("ssh-password-secret", repoB.fullProfile("prof-2")!!.config.password)
   }
 
+  @Test
+  fun backupPreservesPerProfileLockTimeoutsAndFallsBackForLegacyBackups() {
+    val pNever =
+      TunnelProfile(
+        id = "p-never",
+        name = "Daily",
+        config = TunnelConfig(host = "daily.example.com", sshUser = "me", localPort = 3080),
+        lockTimeoutSeconds = 0,
+        autoConnectOnColdStart = true,
+        allowColdStartSessionResume = true,
+        startPath = "/dashboard",
+      )
+    val pStrict =
+      TunnelProfile(
+        id = "p-strict",
+        name = "Prod",
+        config = TunnelConfig(host = "prod.example.com", sshUser = "ops", localPort = 3081),
+        lockTimeoutSeconds = -1,
+        autoConnectOnColdStart = false,
+        allowColdStartSessionResume = false,
+        startPath = "/ops/admin",
+      )
+
+    val modernPayload =
+      ConfigBackupPlanner.buildPayload(
+        profiles = listOf(pNever, pStrict),
+        activeProfileId = "p-never",
+        hostKeys = emptyMap(),
+        globalSettings = BackupGlobalSettings(invalidateOnBiometricEnrollment = true),
+        appVersion = "0.4.2",
+      )
+    val modernPlan =
+      ConfigBackupPlanner.planImport(modernPayload, emptyList(), emptyMap(), BackupImportMode.REPLACE)
+    assertEquals(0, modernPlan.entries[0].profile.lockTimeoutSeconds)
+    assertTrue(modernPlan.entries[0].profile.autoConnectOnColdStart)
+    assertTrue(modernPlan.entries[0].profile.allowColdStartSessionResume)
+    assertEquals("/dashboard", modernPlan.entries[0].profile.startPath)
+
+    assertEquals(-1, modernPlan.entries[1].profile.lockTimeoutSeconds)
+    assertFalse(modernPlan.entries[1].profile.autoConnectOnColdStart)
+    assertFalse(modernPlan.entries[1].profile.allowColdStartSessionResume)
+    assertEquals("/ops/admin", modernPlan.entries[1].profile.startPath)
+
+    // Tampered backup with off-origin or auth-path startPath must be rejected.
+    assertBackupError(BackupErrorKind.INVALID_PAYLOAD) {
+      ConfigBackupCrypto.validatePayload(
+        modernPayload.copy(
+          profiles = listOf(BackupProfileRecord(id = "bad-path", host = "a.example.com", startPath = "https://evil.com/")),
+        ),
+      )
+    }
+    assertBackupError(BackupErrorKind.INVALID_PAYLOAD) {
+      ConfigBackupCrypto.validatePayload(
+        modernPayload.copy(
+          profiles = listOf(BackupProfileRecord(id = "bad-auth", host = "a.example.com", startPath = "/auth/login")),
+        ),
+      )
+    }
+
+    // Legacy backup where BackupProfileRecord.lockTimeoutSeconds was omitted (null) falls back
+    // cleanly to BackupGlobalSettings.lockTimeoutSeconds.
+    val legacyPayload =
+      ConfigBackupPayload(
+        exportedAtMillis = 1_766_588_400_000L,
+        appVersion = "0.4.0",
+        profiles =
+          listOf(
+            BackupProfileRecord(
+              id = "legacy-p",
+              name = "Legacy",
+              host = "legacy.example.com",
+              sshUser = "ops",
+              localPort = 3080,
+              lockTimeoutSeconds = null,
+            ),
+          ),
+        globalSettings = BackupGlobalSettings(lockTimeoutSeconds = 300, invalidateOnBiometricEnrollment = false),
+      )
+    val legacyPlan =
+      ConfigBackupPlanner.planImport(legacyPayload, emptyList(), emptyMap(), BackupImportMode.REPLACE)
+    assertEquals(300, legacyPlan.entries.single().profile.lockTimeoutSeconds)
+  }
+
   private fun assertBackupError(expected: BackupErrorKind, block: () -> Unit) {
     try {
       block()

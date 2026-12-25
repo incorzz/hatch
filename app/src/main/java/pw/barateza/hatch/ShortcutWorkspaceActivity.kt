@@ -201,8 +201,12 @@ private fun ShortcutWorkspaceRoot(
   }
 
   val businessPolicy =
-    remember(session?.businessOrigin) {
-      session?.businessOrigin?.let(BusinessOriginPolicy::fromBoundLocalUrl)
+    remember(session?.businessOrigin, session?.profile?.startPath) {
+      val origin = session?.businessOrigin ?: return@remember null
+      BusinessOriginPolicy.fromBoundLocalUrl(
+        boundLocalUrl = origin,
+        startPath = session?.profile?.startPath ?: "/",
+      )
     }
   val showBusinessPage =
     session != null &&
@@ -250,7 +254,9 @@ private fun ShortcutWorkspaceRoot(
               controller.logout(lockedProfileId)
               onCloseTask()
             },
-            onSessionExpired = { controller.onBusinessSessionExpired(lockedProfileId) },
+            onSessionExpired = { userLoggedOut ->
+              controller.onBusinessSessionExpired(lockedProfileId, userLoggedOut)
+            },
             modifier = Modifier.fillMaxSize(),
           )
         }

@@ -16,6 +16,7 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -47,14 +48,18 @@ import pw.barateza.hatch.auth.BusinessAuthClient
 import pw.barateza.hatch.auth.BusinessAuthProtocol
 import pw.barateza.hatch.auth.BusinessAuthState
 import pw.barateza.hatch.auth.BusinessLockPolicy
+import pw.barateza.hatch.auth.BusinessSessionStore
+import pw.barateza.hatch.auth.BusinessSessionTarget
 import pw.barateza.hatch.auth.DebugAuthTestDouble
 import pw.barateza.hatch.auth.DeviceAuthKeyInfo
 import pw.barateza.hatch.auth.DeviceAuthKeyStore
 import pw.barateza.hatch.auth.HttpBusinessAuthClient
+import pw.barateza.hatch.auth.SessionProbeResult
 import pw.barateza.hatch.auth.SignatureInitResult
 import pw.barateza.hatch.auth.SigningPurpose
 import pw.barateza.hatch.engine.HostKeyStore
 import pw.barateza.hatch.engine.TunnelEngine
+import pw.barateza.hatch.model.BusinessStartPath
 import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.Phase
 import pw.barateza.hatch.model.SshAuthMode
@@ -184,12 +189,16 @@ class TunnelController(
     val engine: TunnelEngine,
     val runtime: MutableStateFlow<SlotRuntime>,
     var collectorJob: Job? = null,
+    var probeJob: Job? = null,
+    var resumeOpenBusiness: Boolean = false,
+    var resumeAutoPromptOnExpired: Boolean = false,
   )
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val settings = SettingsStore(appContext)
   private val hostKeys = HostKeyStore(appContext)
   private val deviceKeys = DeviceAuthKeyStore(appContext)
+  private val businessSessions = BusinessSessionStore(appContext)
   private val demoEngine = DemoTunnelEngine()
 
   private val slots = linkedMapOf<String, ProfileSlot>()
@@ -203,7 +212,6 @@ class TunnelController(
   private val _switcherOpen = MutableStateFlow(false)
   private val _demoConfig = MutableStateFlow<TunnelConfig?>(null)
   private val _deviceKeyInfo = MutableStateFlow<DeviceAuthKeyInfo?>(deviceKeys.currentKeyInfo())
-  private val _lockTimeoutSeconds = MutableStateFlow(settings.lockTimeoutSeconds)
   private val _invalidateOnBiometricEnrollment =
     MutableStateFlow(settings.invalidateOnBiometricEnrollment)
   private val _debugAuthSession = MutableStateFlow<DebugAuthSessionState?>(null)
@@ -212,6 +220,7 @@ class TunnelController(
   private var activeAuthTargetId: String? = null
   private var mainColdStartHandled = false
   private var backgroundedAtMillis: Long? = null
+  private var coldStartBackgroundedAtMillis: Long? = businessSessions.lastBackgroundedAtMillis()
   private var settingsLoadJob: Job? = null
   private var backupJob: Job? = null
   private var pendingExportBytes: ByteArray? = null
@@ -235,7 +244,6 @@ class TunnelController(
   val backupModal: StateFlow<BackupModalState> = _backupModal.asStateFlow()
   val switcherOpen: StateFlow<Boolean> = _switcherOpen.asStateFlow()
   val deviceKeyInfo: StateFlow<DeviceAuthKeyInfo?> = _deviceKeyInfo.asStateFlow()
-  val lockTimeoutSeconds: StateFlow<Int> = _lockTimeoutSeconds.asStateFlow()
   val invalidateOnBiometricEnrollment: StateFlow<Boolean> =
     _invalidateOnBiometricEnrollment.asStateFlow()
   val debugAuthSession: StateFlow<DebugAuthSessionState?> = _debugAuthSession.asStateFlow()
@@ -329,6 +337,8 @@ class TunnelController(
     if (settings.retireLegacyTransport()) {
       TunnelService.markStopped(appContext)
       WebViewProfiles.clearLegacyBusinessSession()
+      businessSessions.clearAll()
+      coldStartBackgroundedAtMillis = null
     }
     val initialProfiles = settings.listConnectionProfiles()
     _profiles.value = initialProfiles
@@ -373,6 +383,13 @@ class TunnelController(
         }
       }
 
+  private fun profileLockTimeoutMs(profileId: String): Long {
+    val seconds =
+      _profiles.value.firstOrNull { it.id == profileId }?.lockTimeoutSeconds
+        ?: TunnelProfile.DEFAULT_LOCK_TIMEOUT_SECONDS
+    return BusinessLockPolicy.lockTimeoutMillisFor(seconds)
+  }
+
   private fun ensureSlot(profileId: String): ProfileSlot {
     slots[profileId]?.let { return it }
     val engine = realEngineFactory(appContext)
@@ -382,7 +399,7 @@ class TunnelController(
           BusinessAuthState(
             phase = AuthPhase.IDLE,
             keyInfo = _deviceKeyInfo.value,
-            lockTimeoutMs = _lockTimeoutSeconds.value * 1_000L,
+            lockTimeoutMs = profileLockTimeoutMs(profileId),
           ),
       )
     val slot = ProfileSlot(profileId, engine, MutableStateFlow(initialRuntime))
@@ -414,34 +431,13 @@ class TunnelController(
             )
           }
         }
-        val currentAuth = slot.runtime.value.auth
-        if (currentAuth.phase == AuthPhase.WAITING_FOR_TUNNEL) {
-          val keyInfo = deviceKeys.currentKeyInfo()
-          _deviceKeyInfo.value = keyInfo
-          when {
-            keyInfo == null ->
-              slot.runtime.update {
-                it.copy(
-                  auth = it.auth.copy(phase = AuthPhase.NEEDS_KEY_SETUP, keyInfo = null, message = null),
-                  autoPromptPending = false,
-                )
-              }
-            keyInfo.invalidated ->
-              slot.runtime.update {
-                it.copy(
-                  auth = it.auth.copy(phase = AuthPhase.KEY_INVALIDATED, keyInfo = keyInfo, message = null),
-                  autoPromptPending = false,
-                )
-              }
-            else ->
-              slot.runtime.update {
-                it.copy(
-                  auth = it.auth.copy(phase = AuthPhase.LOCKED, keyInfo = keyInfo, message = null),
-                  // Preserve autoPromptPending decided when the tunnel started (true for focused
-                  // or shortcut starts, false for silent background cold-start peers).
-                )
-              }
-          }
+        if (slot.runtime.value.auth.phase == AuthPhase.WAITING_FOR_TUNNEL) {
+          val shouldAutoPrompt = slot.runtime.value.autoPromptPending
+          attemptSessionResumeOrLock(
+            profileId = profileId,
+            openBusinessWhenResumed = shouldAutoPrompt,
+            autoPromptOnExpired = shouldAutoPrompt,
+          )
         }
       }
 
@@ -456,9 +452,18 @@ class TunnelController(
             )
           }
         }
+        if (slot.runtime.value.auth.phase == AuthPhase.WAITING_FOR_TUNNEL) {
+          val shouldAutoPrompt = slot.runtime.value.autoPromptPending
+          attemptSessionResumeOrLock(
+            profileId = profileId,
+            openBusinessWhenResumed = shouldAutoPrompt,
+            autoPromptOnExpired = shouldAutoPrompt,
+          )
+        }
       }
 
       Phase.IDLE -> {
+        cancelProbe(profileId)
         cancelAuthIfOwnedBy(profileId)
         webViewPool?.destroy(profileId)
         slot.runtime.update {
@@ -473,9 +478,11 @@ class TunnelController(
       }
 
       Phase.ERROR -> {
+        val hadActiveProbe = slot.probeJob?.isActive == true
+        cancelProbe(profileId)
         slot.runtime.update { rt ->
           val nextAuth =
-            if (rt.auth.phase == AuthPhase.WAITING_FOR_TUNNEL) {
+            if (rt.auth.phase == AuthPhase.WAITING_FOR_TUNNEL || hadActiveProbe) {
               rt.auth.copy(
                 phase = AuthPhase.LOCKED,
                 message = state.error?.let { e -> "${e.title}\n${e.detail}" } ?: "隧道连接失败。",
@@ -550,24 +557,48 @@ class TunnelController(
   fun saveProfile(draft: TunnelProfile): SaveProfileResult {
     val previous = _profiles.value.firstOrNull { it.id == draft.id }
     val targetChanged = previous != null && isTargetChanged(previous.config, draft.config)
+    val normalizedLockTimeout = BusinessLockPolicy.normalizeLockTimeoutSeconds(draft.lockTimeoutSeconds)
+    val normalizedStartPath = BusinessStartPath.sanitize(draft.startPath)
     val effectiveDraft =
       when {
-        previous == null -> draft.copy(userDisconnected = true)
-        targetChanged -> draft.copy(userDisconnected = true)
-        else -> draft.copy(userDisconnected = previous.userDisconnected)
+        previous == null ->
+          draft.copy(
+            userDisconnected = true,
+            lockTimeoutSeconds = normalizedLockTimeout,
+            startPath = normalizedStartPath,
+          )
+        targetChanged ->
+          draft.copy(
+            userDisconnected = true,
+            lockTimeoutSeconds = normalizedLockTimeout,
+            startPath = normalizedStartPath,
+          )
+        else ->
+          draft.copy(
+            userDisconnected = previous.userDisconnected,
+            lockTimeoutSeconds = normalizedLockTimeout,
+            startPath = normalizedStartPath,
+          )
       }
     val result = settings.saveProfile(effectiveDraft)
     if (result !is SaveProfileResult.Saved) return result
 
     val saved = result.profile
+    val savedLockTimeoutMs = BusinessLockPolicy.lockTimeoutMillisFor(saved.lockTimeoutSeconds)
 
     if (targetChanged) {
+      cancelProbe(saved.id)
       cancelAuthIfOwnedBy(saved.id)
       closeBusinessSession(saved.id, clearStorage = true)
       slots[saved.id]?.let { slot ->
         slot.runtime.update {
           it.copy(
-            auth = it.auth.copy(phase = AuthPhase.IDLE, message = null),
+            auth =
+              it.auth.copy(
+                phase = AuthPhase.IDLE,
+                message = null,
+                lockTimeoutMs = savedLockTimeoutMs,
+              ),
             autoPromptPending = false,
           )
         }
@@ -582,7 +613,12 @@ class TunnelController(
         _profiles.value.map { if (it.id == saved.id) saved else it }
       }
     _profiles.value = updatedList
-    ensureSlot(saved.id)
+    val slot = ensureSlot(saved.id)
+    if (!targetChanged) {
+      slot.runtime.update {
+        it.copy(auth = it.auth.copy(lockTimeoutMs = savedLockTimeoutMs))
+      }
+    }
     _slotsRevision.value += 1L
 
     if (result.isNew || _activeProfileId.value == null) {
@@ -596,12 +632,14 @@ class TunnelController(
   }
 
   fun deleteProfile(profileId: String) {
+    cancelProbe(profileId)
     cancelAuthIfOwnedBy(profileId)
     val slot = slots.remove(profileId)
     slot?.collectorJob?.cancel()
     slot?.engine?.dispose()
     webViewPool?.destroy(profileId)
     WebViewProfiles.deleteProfile(WebViewProfiles.profileNameFor(profileId))
+    businessSessions.clear(profileId)
 
     val nextActive = settings.deleteProfile(profileId)
     shortcutSync.onProfileDeleted(profileId)
@@ -635,6 +673,17 @@ class TunnelController(
       rt.auth.isUnlocked && tunnelState.isLive -> {
         slot.runtime.update { it.copy(businessVisible = true) }
       }
+      tunnelState.isLive && slot.probeJob?.isActive == true -> {
+        slot.resumeOpenBusiness = true
+        slot.resumeAutoPromptOnExpired = true
+      }
+      tunnelState.isLive && rt.auth.phase == AuthPhase.IDLE -> {
+        attemptSessionResumeOrLock(
+          profileId = profile.id,
+          openBusinessWhenResumed = true,
+          autoPromptOnExpired = true,
+        )
+      }
       tunnelState.isLive -> {
         val keyInfo = deviceKeys.currentKeyInfo()
         _deviceKeyInfo.value = keyInfo
@@ -662,18 +711,9 @@ class TunnelController(
     }
   }
 
-  fun updateSecuritySettings(
-    lockTimeoutSeconds: Int,
-    invalidateOnBiometricEnrollment: Boolean,
-  ) {
-    settings.lockTimeoutSeconds = lockTimeoutSeconds
+  fun updateSecuritySettings(invalidateOnBiometricEnrollment: Boolean) {
     settings.invalidateOnBiometricEnrollment = invalidateOnBiometricEnrollment
-    _lockTimeoutSeconds.value = settings.lockTimeoutSeconds
     _invalidateOnBiometricEnrollment.value = settings.invalidateOnBiometricEnrollment
-    val timeoutMs = settings.lockTimeoutSeconds * 1_000L
-    for (slot in slots.values) {
-      slot.runtime.update { it.copy(auth = it.auth.copy(lockTimeoutMs = timeoutMs)) }
-    }
   }
 
   fun generateOrRegenerateDeviceKey() {
@@ -697,6 +737,7 @@ class TunnelController(
       result
         .onSuccess { info ->
           _deviceKeyInfo.value = info
+          cancelAllProbes()
           cancelAnyActiveAuth()
           closeAllBusinessSessions(clearStorage = true)
           for (slot in slots.values) {
@@ -813,7 +854,6 @@ class TunnelController(
                     hostKeys = pins,
                     globalSettings =
                       BackupGlobalSettings(
-                        lockTimeoutSeconds = settings.lockTimeoutSeconds,
                         invalidateOnBiometricEnrollment = settings.invalidateOnBiometricEnrollment,
                       ),
                     appVersion = BuildConfig.VERSION_NAME,
@@ -1078,7 +1118,6 @@ class TunnelController(
                     hostKeys.pin(endpoint, fp)
                   }
                   if (plan.willApplyGlobalSettings) {
-                    settings.lockTimeoutSeconds = plan.globalSettings.lockTimeoutSeconds
                     settings.invalidateOnBiometricEnrollment =
                       plan.globalSettings.invalidateOnBiometricEnrollment
                   }
@@ -1087,11 +1126,14 @@ class TunnelController(
 
               val newIds = reloaded.mapTo(hashSetOf()) { it.id }
               for (slot in slots.values) {
+                slot.probeJob?.cancel()
                 slot.collectorJob?.cancel()
                 slot.engine.dispose()
               }
               slots.clear()
               webViewPool?.destroyAll()
+              businessSessions.clearAll()
+              coldStartBackgroundedAtMillis = null
               for (oldId in previousIds) {
                 WebViewProfiles.deleteProfile(WebViewProfiles.profileNameFor(oldId))
                 if (oldId !in newIds) {
@@ -1105,7 +1147,6 @@ class TunnelController(
               }
 
               if (plan.willApplyGlobalSettings) {
-                _lockTimeoutSeconds.value = settings.lockTimeoutSeconds
                 _invalidateOnBiometricEnrollment.value = settings.invalidateOnBiometricEnrollment
               }
               _demoConfig.value = null
@@ -1128,7 +1169,6 @@ class TunnelController(
                     hostKeys.pin(endpoint, fp)
                   }
                   if (plan.willApplyGlobalSettings) {
-                    settings.lockTimeoutSeconds = plan.globalSettings.lockTimeoutSeconds
                     settings.invalidateOnBiometricEnrollment =
                       plan.globalSettings.invalidateOnBiometricEnrollment
                   }
@@ -1136,12 +1176,7 @@ class TunnelController(
                 }
 
               if (plan.willApplyGlobalSettings) {
-                _lockTimeoutSeconds.value = settings.lockTimeoutSeconds
                 _invalidateOnBiometricEnrollment.value = settings.invalidateOnBiometricEnrollment
-                val timeoutMs = settings.lockTimeoutSeconds * 1_000L
-                for (slot in slots.values) {
-                  slot.runtime.update { it.copy(auth = it.auth.copy(lockTimeoutMs = timeoutMs)) }
-                }
               }
               _demoConfig.value = null
               _profiles.value = reloaded
@@ -1345,15 +1380,29 @@ class TunnelController(
       return
     }
     val rt = slot.runtime.value
-    if (rt.auth.isUnlocked) {
-      slot.runtime.update { it.copy(businessOrigin = origin, businessVisible = true) }
-    } else {
-      // Never reveal or load the business page before biometric authentication passes.
-      slot.runtime.update {
-        it.copy(
-          auth = it.auth.copy(phase = AuthPhase.LOCKED, message = null),
-          autoPromptPending = true,
+    when {
+      rt.auth.isUnlocked -> {
+        slot.runtime.update { it.copy(businessOrigin = origin, businessVisible = true) }
+      }
+      slot.probeJob?.isActive == true -> {
+        slot.resumeOpenBusiness = true
+        slot.resumeAutoPromptOnExpired = true
+      }
+      rt.auth.phase == AuthPhase.IDLE -> {
+        attemptSessionResumeOrLock(
+          profileId = profileId,
+          openBusinessWhenResumed = true,
+          autoPromptOnExpired = true,
         )
+      }
+      else -> {
+        // Never reveal or load the business page before session probe or biometric auth passes.
+        slot.runtime.update {
+          it.copy(
+            auth = it.auth.copy(phase = AuthPhase.LOCKED, message = null),
+            autoPromptPending = true,
+          )
+        }
       }
     }
   }
@@ -1363,6 +1412,7 @@ class TunnelController(
   }
 
   fun disconnect(profileId: String) {
+    cancelProbe(profileId)
     cancelAuthIfOwnedBy(profileId)
     updateProfileDisconnectedFlag(profileId, disconnected = true)
     closeBusinessSession(profileId, clearStorage = false)
@@ -1380,6 +1430,7 @@ class TunnelController(
   }
 
   fun disconnectAll() {
+    cancelAllProbes()
     cancelAnyActiveAuth()
     stopDebugAuthSession()
     settings.markAllUserDisconnected()
@@ -1401,6 +1452,7 @@ class TunnelController(
   }
 
   fun logout(profileId: String) {
+    cancelProbe(profileId)
     cancelAuthIfOwnedBy(profileId)
     updateProfileDisconnectedFlag(profileId, disconnected = true)
 
@@ -1432,7 +1484,8 @@ class TunnelController(
     }
   }
 
-  fun onBusinessSessionExpired(profileId: String) {
+  fun onBusinessSessionExpired(profileId: String, userLoggedOut: Boolean = false) {
+    cancelProbe(profileId)
     cancelAuthIfOwnedBy(profileId)
     closeBusinessSession(profileId, clearStorage = true)
     slots[profileId]?.runtime?.update {
@@ -1440,11 +1493,41 @@ class TunnelController(
         auth =
           it.auth.copy(
             phase = AuthPhase.LOCKED,
-            message = "业务会话已过期，请重新验证身份并登录。",
+            message =
+              if (userLoggedOut) {
+                "已退出业务登录，请验证身份重新登录。"
+              } else {
+                "业务会话已过期，请重新验证身份并登录。"
+              },
           ),
-        autoPromptPending = false,
+        autoPromptPending = !userLoggedOut,
       )
     }
+  }
+
+  /**
+   * Clears all isolated WebView storage (cookies, WebStorage, HTTP cache, history) and resume
+   * metadata for [profileId] without disconnecting its SSH tunnel or affecting other profiles.
+   */
+  fun clearProfileWebData(profileId: String) {
+    val profile = _profiles.value.firstOrNull { it.id == profileId } ?: return
+    cancelProbe(profileId)
+    cancelAuthIfOwnedBy(profileId)
+    closeBusinessSession(profileId, clearStorage = true)
+    slots[profileId]?.let { slot ->
+      val isLive = slot.engine.state.value.isLive
+      slot.runtime.update {
+        it.copy(
+          auth =
+            it.auth.copy(
+              phase = if (isLive) AuthPhase.LOCKED else AuthPhase.IDLE,
+              message = if (isLive) "已清除该配置的本地网页数据，请重新验证身份并登录。" else null,
+            ),
+          autoPromptPending = false,
+        )
+      }
+    }
+    Toast.makeText(appContext, "已清除「${profile.displayName}」的本地网页数据与会话", Toast.LENGTH_SHORT).show()
   }
 
   override fun trustHostKey() {
@@ -1505,7 +1588,11 @@ class TunnelController(
       val slot = ensureSlot(profile.id)
       slot.runtime.update {
         it.copy(
-          auth = it.auth.copy(keyInfo = keyInfo, lockTimeoutMs = _lockTimeoutSeconds.value * 1_000L),
+          auth =
+            it.auth.copy(
+              keyInfo = keyInfo,
+              lockTimeoutMs = BusinessLockPolicy.lockTimeoutMillisFor(profile.lockTimeoutSeconds),
+            ),
         )
       }
       val shouldAutoConnect =
@@ -1515,6 +1602,7 @@ class TunnelController(
           hasEndpointConfig = profile.config.host.isNotBlank() && profile.config.sshUser.isNotBlank(),
           hasSshCredentials = hasCredentials(profile.config),
           hasDeviceKey = keyInfo != null && !keyInfo.invalidated,
+          autoConnectOnColdStart = profile.autoConnectOnColdStart,
         )
       if (!shouldAutoConnect) continue
 
@@ -1523,12 +1611,11 @@ class TunnelController(
       when {
         liveState.isLive -> {
           if (!slot.runtime.value.auth.isUnlocked) {
-            slot.runtime.update {
-              it.copy(
-                auth = it.auth.copy(phase = AuthPhase.LOCKED, message = null),
-                autoPromptPending = isFocused,
-              )
-            }
+            attemptSessionResumeOrLock(
+              profileId = profile.id,
+              openBusinessWhenResumed = isFocused,
+              autoPromptOnExpired = isFocused,
+            )
           }
         }
         liveState.isBusy -> {
@@ -1554,7 +1641,13 @@ class TunnelController(
     val keyInfo = deviceKeys.currentKeyInfo()
     _deviceKeyInfo.value = keyInfo
     slot.runtime.update {
-      it.copy(auth = it.auth.copy(keyInfo = keyInfo, lockTimeoutMs = _lockTimeoutSeconds.value * 1_000L))
+      it.copy(
+        auth =
+          it.auth.copy(
+            keyInfo = keyInfo,
+            lockTimeoutMs = BusinessLockPolicy.lockTimeoutMillisFor(profile.lockTimeoutSeconds),
+          ),
+      )
     }
 
     val tunnelState = slot.engine.state.value
@@ -1564,18 +1657,11 @@ class TunnelController(
         slot.runtime.update { it.copy(businessOrigin = tunnelState.localUrl, businessVisible = true) }
       }
       tunnelState.isLive -> {
-        val nextPhase =
-          when {
-            keyInfo == null -> AuthPhase.NEEDS_KEY_SETUP
-            keyInfo.invalidated -> AuthPhase.KEY_INVALIDATED
-            else -> AuthPhase.LOCKED
-          }
-        slot.runtime.update {
-          it.copy(
-            auth = it.auth.copy(phase = nextPhase, keyInfo = keyInfo, message = null),
-            autoPromptPending = nextPhase == AuthPhase.LOCKED,
-          )
-        }
+        attemptSessionResumeOrLock(
+          profileId = profile.id,
+          openBusinessWhenResumed = true,
+          autoPromptOnExpired = true,
+        )
       }
       tunnelState.isBusy -> {
         slot.runtime.update {
@@ -1608,23 +1694,27 @@ class TunnelController(
 
   /** Called by [ProcessForegroundTracker] only when the entire Hatch process enters background. */
   fun onProcessBackgrounded() {
-    backgroundedAtMillis = System.currentTimeMillis()
+    val now = System.currentTimeMillis()
+    backgroundedAtMillis = now
+    coldStartBackgroundedAtMillis = now
+    businessSessions.setLastBackgroundedAtMillis(now)
   }
 
   /**
-   * Called by [ProcessForegroundTracker] only when the process returns from background. If the
+   * Called by [ProcessForegroundTracker] only when the process returns from background. If a finite
    * lock timeout elapsed, ALL unlocked profiles lock immediately; whichever Activity is in the
    * foreground consumes `autoPromptPending` only for its own displayed profile.
    */
   fun onProcessForegrounded() {
     val bgAt = backgroundedAtMillis
     backgroundedAtMillis = null
+    businessSessions.setLastBackgroundedAtMillis(null)
     if (bgAt == null) return
     val now = System.currentTimeMillis()
-    val timeoutMs = _lockTimeoutSeconds.value * 1_000L
 
     for (slot in slots.values) {
       val currentAuth = slot.runtime.value.auth
+      val timeoutMs = profileLockTimeoutMs(slot.profileId)
       val shouldLock =
         BusinessLockPolicy.shouldLockOnForegroundReturn(
           currentPhase = currentAuth.phase,
@@ -1633,6 +1723,7 @@ class TunnelController(
           lockTimeoutMs = timeoutMs,
         )
       if (shouldLock) {
+        cancelProbe(slot.profileId)
         slot.runtime.update {
           it.copy(
             businessVisible = false,
@@ -1653,7 +1744,7 @@ class TunnelController(
           currentPhase = debug.auth.phase,
           backgroundedAtMillis = bgAt,
           nowMillis = now,
-          lockTimeoutMs = timeoutMs,
+          lockTimeoutMs = debug.auth.lockTimeoutMs,
         )
       if (shouldLockDebug) {
         _debugAuthSession.value =
@@ -1671,6 +1762,240 @@ class TunnelController(
   }
 
   // ------------------------------------------- single-queue biometric auth ---
+
+  /**
+   * Attempts to resume a persisted WebView session for [profileId] after verifying local security
+   * invariants (Multi-Profile isolation, valid non-invalidated Keystore key, matching target
+   * metadata, and lock timeout window) and performing an HTTP liveness probe over the bound tunnel.
+   *
+   * Fails closed to [AuthPhase.LOCKED] whenever any check or probe fails.
+   */
+  private fun attemptSessionResumeOrLock(
+    profileId: String,
+    openBusinessWhenResumed: Boolean,
+    autoPromptOnExpired: Boolean,
+  ) {
+    val profile = _profiles.value.firstOrNull { it.id == profileId } ?: return
+    val slot = ensureSlot(profile.id)
+    val tunnelState = slot.engine.state.value
+    if (slot.runtime.value.auth.isUnlocked) {
+      if (openBusinessWhenResumed && tunnelState.isLive) {
+        slot.runtime.update {
+          it.copy(businessOrigin = tunnelState.localUrl, businessVisible = true)
+        }
+      }
+      return
+    }
+    if (activeAuthTargetId == profileId && activeAuthJob?.isActive == true) {
+      return
+    }
+    if (slot.probeJob?.isActive == true) {
+      slot.resumeOpenBusiness = slot.resumeOpenBusiness || openBusinessWhenResumed
+      slot.resumeAutoPromptOnExpired = slot.resumeAutoPromptOnExpired || autoPromptOnExpired
+      return
+    }
+
+    val originUrl = tunnelState.takeIf { it.isLive }?.localUrl ?: return
+    if (BusinessOriginPolicy.fromBoundLocalUrl(originUrl) == null) {
+      slot.runtime.update {
+        it.copy(
+          auth = it.auth.copy(phase = AuthPhase.LOCKED, message = "隧道绑定的本地地址无效。"),
+          autoPromptPending = false,
+        )
+      }
+      return
+    }
+
+    val keyInfo = deviceKeys.currentKeyInfo()
+    _deviceKeyInfo.value = keyInfo
+    when {
+      keyInfo == null -> {
+        businessSessions.clear(profileId)
+        slot.runtime.update {
+          it.copy(
+            auth = it.auth.copy(phase = AuthPhase.NEEDS_KEY_SETUP, keyInfo = null, message = null),
+            autoPromptPending = false,
+          )
+        }
+        return
+      }
+      keyInfo.invalidated -> {
+        handleSharedKeyInvalidated()
+        return
+      }
+    }
+
+    val multiProfileOk = WebViewIsolationPolicy.allowConcurrentUnlockedSessions(multiProfileCheck())
+    val profileName = WebViewProfiles.profileNameFor(profileId)
+    val cookieHeader =
+      if (multiProfileOk) {
+        runCatching { WebViewProfiles.cookieManager(profileName).getCookie(originUrl) }
+          .getOrNull()
+          ?.trim()
+          .orEmpty()
+      } else {
+        ""
+      }
+    val targetFp = BusinessSessionTarget.fingerprint(profile.config)
+    val metadataMatches = businessSessions.matches(profileId, keyInfo.keyId, targetFp)
+    val timeoutMs = BusinessLockPolicy.lockTimeoutMillisFor(profile.lockTimeoutSeconds)
+
+    val canResume =
+      BusinessLockPolicy.canAttemptColdStartSessionResume(
+        multiProfileSupported = multiProfileOk,
+        hasValidDeviceKey = true,
+        hasPersistedCookie = cookieHeader.isNotEmpty(),
+        sessionMetadataMatches = metadataMatches,
+        lockTimeoutMs = timeoutMs,
+        lastBackgroundedAtMillis = coldStartBackgroundedAtMillis,
+        nowMillis = System.currentTimeMillis(),
+        allowColdStartResume = profile.allowColdStartSessionResume,
+      )
+    if (!canResume) {
+      slot.runtime.update {
+        it.copy(
+          auth = it.auth.copy(phase = AuthPhase.LOCKED, keyInfo = keyInfo, message = null),
+          autoPromptPending = autoPromptOnExpired,
+        )
+      }
+      return
+    }
+
+    slot.resumeOpenBusiness = openBusinessWhenResumed
+    slot.resumeAutoPromptOnExpired = autoPromptOnExpired
+    slot.runtime.update {
+      it.copy(
+        auth =
+          it.auth.copy(
+            phase = AuthPhase.AUTHENTICATING,
+            keyInfo = keyInfo,
+            message = "正在检查现有会话…",
+          ),
+        autoPromptPending = false,
+      )
+    }
+
+    val job =
+      scope.launch(start = CoroutineStart.LAZY) {
+        try {
+          // Silently verify the hardware Keystore entry is still intact and not invalidated by
+          // new biometric enrollment (Signature.initSign does not show a biometric prompt).
+          val keyCheck = withContext(Dispatchers.IO) { deviceKeys.prepareSignature() }
+          when (keyCheck) {
+            SignatureInitResult.NoKey -> {
+              _deviceKeyInfo.value = null
+              businessSessions.clear(profileId)
+              slot.runtime.update {
+                it.copy(
+                  auth = it.auth.copy(phase = AuthPhase.NEEDS_KEY_SETUP, keyInfo = null, message = null),
+                  autoPromptPending = false,
+                )
+              }
+              return@launch
+            }
+            SignatureInitResult.KeyInvalidated -> {
+              handleSharedKeyInvalidated()
+              return@launch
+            }
+            is SignatureInitResult.Error -> {
+              slot.runtime.update {
+                it.copy(
+                  auth =
+                    it.auth.copy(
+                      phase = AuthPhase.LOCKED,
+                      keyInfo = keyInfo,
+                      message = "无法访问签名密钥：${keyCheck.message}",
+                    ),
+                  autoPromptPending = false,
+                )
+              }
+              return@launch
+            }
+            is SignatureInitResult.Ready -> {
+              if (keyCheck.keyId != keyInfo.keyId) {
+                businessSessions.clear(profileId)
+                slot.runtime.update {
+                  it.copy(
+                    auth = it.auth.copy(phase = AuthPhase.LOCKED, keyInfo = deviceKeys.currentKeyInfo(), message = null),
+                    autoPromptPending = slot.resumeAutoPromptOnExpired,
+                  )
+                }
+                return@launch
+              }
+            }
+          }
+
+          val probeResult =
+            withContext(Dispatchers.IO) {
+              authClient.probeSession(originUrl, cookieHeader, profile.startPath)
+            }
+
+          // Re-check live state & ownership after IO suspension before modifying UI state.
+          val liveNow = slot.engine.state.value
+          if (
+            !liveNow.isLive ||
+              liveNow.localUrl != originUrl ||
+              slot.runtime.value.auth.phase != AuthPhase.AUTHENTICATING ||
+              (activeAuthTargetId == profileId && activeAuthJob?.isActive == true)
+          ) {
+            return@launch
+          }
+
+          when (probeResult) {
+            is SessionProbeResult.Valid -> {
+              if (probeResult.setCookieHeaders.isNotEmpty()) {
+                WebViewProfiles.setBusinessCookies(profileName, originUrl, probeResult.setCookieHeaders)
+              }
+              slot.runtime.update {
+                it.copy(
+                  businessOrigin = originUrl,
+                  businessVisible = slot.resumeOpenBusiness,
+                  auth = it.auth.copy(phase = AuthPhase.UNLOCKED, keyInfo = keyInfo, message = null),
+                  autoPromptPending = false,
+                )
+              }
+            }
+            is SessionProbeResult.Expired -> {
+              closeBusinessSession(profileId, clearStorage = true)
+              slot.runtime.update {
+                it.copy(
+                  auth =
+                    it.auth.copy(
+                      phase = AuthPhase.LOCKED,
+                      keyInfo = keyInfo,
+                      message = "登录会话已过期，请验证身份重新登录。",
+                    ),
+                  autoPromptPending = slot.resumeAutoPromptOnExpired,
+                )
+              }
+            }
+            is SessionProbeResult.Error -> {
+              slot.runtime.update {
+                it.copy(
+                  auth =
+                    it.auth.copy(
+                      phase = AuthPhase.LOCKED,
+                      keyInfo = keyInfo,
+                      message = "无法确认现有会话状态（${probeResult.message}），请验证身份或重试。",
+                    ),
+                  autoPromptPending = false,
+                )
+              }
+            }
+          }
+        } catch (cancellation: CancellationException) {
+          throw cancellation
+        } finally {
+          if (slot.probeJob === coroutineContext[Job]) {
+            slot.probeJob = null
+            slot.resumeOpenBusiness = false
+            slot.resumeAutoPromptOnExpired = false
+          }
+        }
+      }
+    slot.probeJob = job
+    job.start()
+  }
 
   fun requestUnlock(activity: FragmentActivity, profileId: String) {
     val profile = _profiles.value.firstOrNull { it.id == profileId } ?: return
@@ -1719,6 +2044,7 @@ class TunnelController(
 
     val profile = _profiles.value.firstOrNull { it.id == profileId } ?: return
     val slot = ensureSlot(profile.id)
+    cancelProbe(profileId)
     slot.runtime.update { it.copy(autoPromptPending = false) }
 
     val originUrl =
@@ -1886,6 +2212,12 @@ class TunnelController(
 
               val profileName = WebViewProfiles.profileNameFor(profileId)
               WebViewProfiles.setBusinessCookies(profileName, originUrl, verifyResult.setCookieHeaders)
+              businessSessions.recordAuthenticated(
+                profileId = profileId,
+                keyId = ready.keyId,
+                targetFingerprint = BusinessSessionTarget.fingerprint(profile.config),
+                authenticatedAtMillis = System.currentTimeMillis(),
+              )
               slot.runtime.update {
                 it.copy(
                   businessOrigin = originUrl,
@@ -1939,7 +2271,7 @@ class TunnelController(
           BusinessAuthState(
             phase = AuthPhase.LOCKED,
             keyInfo = keyInfo,
-            lockTimeoutMs = _lockTimeoutSeconds.value * 1_000L,
+            lockTimeoutMs = BusinessAuthState.DEFAULT_LOCK_TIMEOUT_MS,
           ),
         visible = false,
         sessionEpoch = System.nanoTime(),
@@ -2195,6 +2527,7 @@ class TunnelController(
       )
     }
     if (clearStorage) {
+      businessSessions.clear(profileId)
       WebViewProfiles.clearBusinessSession(WebViewProfiles.profileNameFor(profileId))
     }
   }
@@ -2213,12 +2546,17 @@ class TunnelController(
         WebViewProfiles.clearBusinessSession(WebViewProfiles.profileNameFor(profileId))
       }
     }
+    if (clearStorage) {
+      businessSessions.clearAll()
+      coldStartBackgroundedAtMillis = null
+    }
     stopDebugAuthSession()
   }
 
   private fun handleSharedKeyInvalidated() {
     val keyInfo = deviceKeys.currentKeyInfo()
     _deviceKeyInfo.value = keyInfo
+    cancelAllProbes()
     cancelAnyActiveAuth()
     closeAllBusinessSessions(clearStorage = true)
     for (slot in slots.values) {
@@ -2234,6 +2572,23 @@ class TunnelController(
           autoPromptPending = false,
         )
       }
+    }
+  }
+
+  private fun cancelProbe(profileId: String) {
+    val slot = slots[profileId] ?: return
+    slot.probeJob?.cancel()
+    slot.probeJob = null
+    slot.resumeOpenBusiness = false
+    slot.resumeAutoPromptOnExpired = false
+  }
+
+  private fun cancelAllProbes() {
+    for (slot in slots.values) {
+      slot.probeJob?.cancel()
+      slot.probeJob = null
+      slot.resumeOpenBusiness = false
+      slot.resumeAutoPromptOnExpired = false
     }
   }
 

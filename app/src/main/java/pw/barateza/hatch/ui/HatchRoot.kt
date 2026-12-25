@@ -85,7 +85,6 @@ fun HatchRoot(
   val backupModal by controller.backupModal.collectAsStateWithLifecycle()
   val switcherOpen by controller.switcherOpen.collectAsStateWithLifecycle()
   val deviceKeyInfo by controller.deviceKeyInfo.collectAsStateWithLifecycle()
-  val lockTimeoutSeconds by controller.lockTimeoutSeconds.collectAsStateWithLifecycle()
   val invalidateOnEnroll by controller.invalidateOnBiometricEnrollment.collectAsStateWithLifecycle()
   val debugAuthSession by controller.debugAuthSession.collectAsStateWithLifecycle()
 
@@ -101,8 +100,12 @@ fun HatchRoot(
   val activeCount = remember(summaries) { summaries.count { it.isTunnelActive } }
 
   val businessPolicy =
-    remember(activeSession?.businessOrigin) {
-      activeSession?.businessOrigin?.let(BusinessOriginPolicy::fromBoundLocalUrl)
+    remember(activeSession?.businessOrigin, activeSession?.profile?.startPath) {
+      val origin = activeSession?.businessOrigin ?: return@remember null
+      BusinessOriginPolicy.fromBoundLocalUrl(
+        boundLocalUrl = origin,
+        startPath = activeSession?.profile?.startPath ?: "/",
+      )
     }
   val debugPolicy =
     remember(debugAuthSession?.originUrl) {
@@ -336,7 +339,9 @@ fun HatchRoot(
           onRetryTunnel = { controller.retryNow(session.profile.id) },
           onDisconnect = { controller.disconnect(session.profile.id) },
           onLogout = { controller.logout(session.profile.id) },
-          onSessionExpired = { controller.onBusinessSessionExpired(session.profile.id) },
+          onSessionExpired = { userLoggedOut ->
+            controller.onBusinessSessionExpired(session.profile.id, userLoggedOut)
+          },
           modifier =
             Modifier
               .fillMaxSize()
@@ -388,7 +393,7 @@ fun HatchRoot(
           onRetryTunnel = {},
           onDisconnect = controller::stopDebugAuthSession,
           onLogout = controller::stopDebugAuthSession,
-          onSessionExpired = controller::onDebugAuthSessionExpired,
+          onSessionExpired = { controller.onDebugAuthSessionExpired() },
           modifier =
             Modifier
               .fillMaxSize()
@@ -460,6 +465,7 @@ fun HatchRoot(
               onForgetHostKey = controller::forgetHostKey,
               onSave = controller::saveProfile,
               onPinShortcut = if (modal.isNew) null else pinShortcutAction,
+              onClearWebData = if (modal.isNew) null else ({ controller.clearProfileWebData(modal.profile.id) }),
               onDelete = if (modal.isNew) null else ({ controller.deleteProfile(modal.profile.id) }),
               onOpenGlobalSecurity = controller::openGlobalSecuritySettings,
               onClose = controller::closeSettings,
@@ -469,7 +475,6 @@ fun HatchRoot(
           SettingsModalState.GlobalSecurity ->
             GlobalSecurityScreen(
               deviceKeyInfo = deviceKeyInfo,
-              lockTimeoutSeconds = lockTimeoutSeconds,
               invalidateOnBiometricEnrollment = invalidateOnEnroll,
               onGenerateDeviceKey = controller::generateOrRegenerateDeviceKey,
               onCopyDevicePublicKey = controller::copyDevicePublicKey,

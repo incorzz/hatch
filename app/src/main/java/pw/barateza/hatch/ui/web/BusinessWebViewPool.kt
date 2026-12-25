@@ -77,10 +77,11 @@ class BusinessWebViewPool(
     val profileId: String,
     val profileName: String,
     val originUrl: String,
+    val homeUrl: String,
     val sessionEpoch: Long,
     internal val contextWrapper: MutableContextWrapper,
     val webView: WebView,
-    internal var onSessionExpired: () -> Unit,
+    internal var onSessionExpired: (userLoggedOut: Boolean) -> Unit,
   ) {
     private val _progress = MutableStateFlow(0)
     private val _rendererCrashed = MutableStateFlow(false)
@@ -108,7 +109,7 @@ class BusinessWebViewPool(
     profileId: String,
     policy: BusinessOriginPolicy,
     sessionEpoch: Long,
-    onSessionExpired: () -> Unit,
+    onSessionExpired: (userLoggedOut: Boolean) -> Unit,
     forceRecreate: Boolean = false,
   ): ManagedWebView {
     val existing = entries[profileId]
@@ -116,6 +117,7 @@ class BusinessWebViewPool(
       !forceRecreate &&
         existing != null &&
         existing.originUrl == policy.originUrl &&
+        existing.homeUrl == policy.homeUrl &&
         existing.sessionEpoch == sessionEpoch &&
         !existing.rendererCrashed.value
     ) {
@@ -181,7 +183,8 @@ class BusinessWebViewPool(
               return when (policy.classifyNavigation(request.url)) {
                 NavigationDecision.ALLOW -> false
                 NavigationDecision.AUTH_REQUIRED -> {
-                  view.post { managed.onSessionExpired() }
+                  val userLoggedOut = policy.isLoggedOutPath(request.url)
+                  view.post { managed.onSessionExpired(userLoggedOut) }
                   true
                 }
                 NavigationDecision.BLOCK -> {
@@ -236,6 +239,7 @@ class BusinessWebViewPool(
         profileId = profileId,
         profileName = profileName,
         originUrl = policy.originUrl,
+        homeUrl = policy.homeUrl,
         sessionEpoch = sessionEpoch,
         contextWrapper = wrapper,
         webView = webView,

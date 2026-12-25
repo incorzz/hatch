@@ -178,4 +178,73 @@ class ProfileRepositoryTest {
     assertNull(secrets.get(ProfileSecretKeys.LEGACY_PRIVATE_KEY))
     assertNull(secrets.get(ProfileSecretKeys.LEGACY_PASSPHRASE))
   }
+
+  @Test
+  fun persistsAndNormalizesLockTimeoutIndependentlyPerProfile() {
+    val plain = InMemoryPlainStore()
+    val legacy = InMemoryPlainStore()
+    val secrets = InMemorySecretStore()
+    val repo = ProfileRepository(plain, legacy, secrets) { "p-lock" }
+
+    val draft = repo.createDraftProfile()
+    assertEquals(0, draft.lockTimeoutSeconds)
+    assertTrue(draft.autoConnectOnColdStart)
+    assertTrue(draft.allowColdStartSessionResume)
+    assertEquals("/", draft.startPath)
+
+    val pDaily =
+      TunnelProfile(
+        id = "daily",
+        name = "Daily",
+        config = TunnelConfig(host = "daily.example.com", sshUser = "me", localPort = 3080),
+        lockTimeoutSeconds = 0,
+        autoConnectOnColdStart = true,
+        allowColdStartSessionResume = true,
+        startPath = "/dashboard",
+      )
+    val pProd =
+      TunnelProfile(
+        id = "prod",
+        name = "Prod",
+        config = TunnelConfig(host = "prod.example.com", sshUser = "ops", localPort = 3081),
+        lockTimeoutSeconds = -1,
+        autoConnectOnColdStart = false,
+        allowColdStartSessionResume = false,
+        startPath = "ops/panel?env=prod",
+      )
+    val pClamped =
+      TunnelProfile(
+        id = "strict",
+        name = "Strict",
+        config = TunnelConfig(host = "strict.example.com", sshUser = "ops", localPort = 3082),
+        lockTimeoutSeconds = 10,
+        startPath = "https://evil.example.com/",
+      )
+
+    assertTrue(repo.saveProfile(pDaily) is SaveProfileResult.Saved)
+    assertTrue(repo.saveProfile(pProd) is SaveProfileResult.Saved)
+    assertTrue(repo.saveProfile(pClamped) is SaveProfileResult.Saved)
+
+    val loadedDaily = repo.connectionProfile("daily")!!
+    assertEquals(0, loadedDaily.lockTimeoutSeconds)
+    assertTrue(loadedDaily.autoConnectOnColdStart)
+    assertTrue(loadedDaily.allowColdStartSessionResume)
+    assertEquals("/dashboard", loadedDaily.startPath)
+
+    val loadedProd = repo.connectionProfile("prod")!!
+    assertEquals(-1, loadedProd.lockTimeoutSeconds)
+    assertFalse(loadedProd.autoConnectOnColdStart)
+    assertFalse(loadedProd.allowColdStartSessionResume)
+    assertEquals("/ops/panel?env=prod", loadedProd.startPath)
+
+    val loadedStrict = repo.connectionProfile("strict")!!
+    assertEquals(30, loadedStrict.lockTimeoutSeconds)
+    assertEquals("/", loadedStrict.startPath)
+
+    // Updating one profile's lock timeout does not affect sibling profiles.
+    val updatedProd = loadedProd.copy(lockTimeoutSeconds = 14_400)
+    assertTrue(repo.saveProfile(updatedProd) is SaveProfileResult.Saved)
+    assertEquals(0, repo.connectionProfile("daily")!!.lockTimeoutSeconds)
+    assertEquals(14_400, repo.connectionProfile("prod")!!.lockTimeoutSeconds)
+  }
 }

@@ -53,8 +53,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import pw.barateza.hatch.BuildConfig
+import pw.barateza.hatch.auth.BusinessAuthState
+import pw.barateza.hatch.auth.BusinessLockPolicy
 import pw.barateza.hatch.auth.DebugAuthTestDouble
 import pw.barateza.hatch.auth.DeviceAuthKeyInfo
+import pw.barateza.hatch.model.BusinessStartPath
 import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.SshAuthMode
 import pw.barateza.hatch.model.TunnelProfile
@@ -76,6 +80,7 @@ fun ProfileEditorScreen(
   onForgetHostKey: (HostEndpoint) -> Unit,
   onSave: (TunnelProfile) -> SaveProfileResult,
   onPinShortcut: ((TunnelProfile) -> Unit)? = null,
+  onClearWebData: (() -> Unit)? = null,
   onDelete: (() -> Unit)? = null,
   onOpenGlobalSecurity: () -> Unit,
   onClose: () -> Unit,
@@ -83,8 +88,15 @@ fun ProfileEditorScreen(
 ) {
   var name by remember(profile.id, isNew) { mutableStateOf(profile.name) }
   var draft by remember(profile.id, isNew) { mutableStateOf(profile.config) }
+  var lockTimeoutSeconds by remember(profile.id, isNew) { mutableIntStateOf(profile.lockTimeoutSeconds) }
+  var autoConnectOnColdStart by remember(profile.id, isNew) { mutableStateOf(profile.autoConnectOnColdStart) }
+  var allowColdStartSessionResume by remember(profile.id, isNew) {
+    mutableStateOf(profile.allowColdStartSessionResume)
+  }
+  var startPath by remember(profile.id, isNew) { mutableStateOf(profile.startPath) }
   var showSecrets by remember { mutableStateOf(false) }
   var hostKeyRevision by remember { mutableIntStateOf(0) }
+  var confirmClearWebData by remember { mutableStateOf(false) }
   var confirmDelete by remember { mutableStateOf(false) }
   var saveConflictError by remember(profile.id, isNew) { mutableStateOf<String?>(null) }
 
@@ -121,6 +133,7 @@ fun ProfileEditorScreen(
       !activeEndpoint.connectHost.contains(']') &&
       '/' !in activeEndpoint.connectHost &&
       !HostEndpoint.hasUnexpectedPortSuffix(activeEndpoint.connectHost)
+  val normalizedStartPath = remember(startPath) { BusinessStartPath.normalizeOrNull(startPath) }
   val valid =
     hostValid &&
       draft.sshUser.isNotBlank() &&
@@ -128,7 +141,8 @@ fun ProfileEditorScreen(
       parsedLocalPort != null &&
       portConflict == null &&
       parsePort(remotePort) != null &&
-      remoteHost.isNotBlank()
+      remoteHost.isNotBlank() &&
+      normalizedStartPath != null
 
   HatchTheme(darkTheme = true) {
     Surface(
@@ -263,6 +277,31 @@ fun ProfileEditorScreen(
           fontSize = 10.5.sp,
           lineHeight = 15.sp,
         )
+        Spacer(Modifier.height(10.dp))
+        Field(
+          label = "业务起始路径（可选）",
+          value = startPath,
+          onChange = { startPath = it.trim() },
+          placeholder = "/ 或 /dashboard",
+        )
+        if (normalizedStartPath == null) {
+          Text(
+            "起始路径必须为同源相对路径（如 / 或 /dashboard），不可含外域地址、反斜杠或 /auth/login。",
+            color = SignalKit.fault,
+            fontFamily = SignalKit.sans,
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+          )
+          Spacer(Modifier.height(4.dp))
+        } else {
+          Text(
+            "解锁后默认打开 http://127.0.0.1:$localPort$normalizedStartPath，冷启动会话探活也会请求该路径。",
+            color = SignalKit.muted,
+            fontFamily = SignalKit.sans,
+            fontSize = 10.5.sp,
+            lineHeight = 15.sp,
+          )
+        }
 
         Section("SSH 认证")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.selectableGroup()) {
@@ -352,6 +391,12 @@ fun ProfileEditorScreen(
         }
 
         Section("断线重连与保活")
+        ToggleRow(
+          title = "冷启动自动连接",
+          subtitle = "打开 Hatch 主应用时自动恢复此隧道（前提是上次未手动断开）。关闭后仅在手动点按或通过快捷方式打开时连接。",
+          checked = autoConnectOnColdStart,
+          onChange = { autoConnectOnColdStart = it },
+        )
         StepperRow(
           title = "最大重试次数",
           subtitle = "设为 0 时无限重试。",
@@ -421,10 +466,93 @@ fun ProfileEditorScreen(
           onChange = { draft = draft.copy(adaptive = it) },
         )
 
+        Section("会话锁定")
+        Text(
+          "后台自动锁定",
+          color = SignalKit.body,
+          fontFamily = SignalKit.sans,
+          fontWeight = FontWeight.W500,
+          fontSize = 14.sp,
+        )
+        Spacer(Modifier.height(2.dp))
+        val isImmediateLock = lockTimeoutSeconds == BusinessAuthState.LOCK_TIMEOUT_IMMEDIATE_SECONDS
+        Text(
+          when {
+            isImmediateLock ->
+              "当前为「立即」，应用切入后台后返回即刻锁定此配置页面，且冷启动不复用旧会话。"
+            lockTimeoutSeconds <= 0 ->
+              "当前为「从不」，此配置跟随服务端会话有效期；仅在会话过期、密钥失效或退出登录时重新验证。"
+            else ->
+              "应用在后台停留超过 ${BusinessLockPolicy.formatLockTimeoutShortLabel(lockTimeoutSeconds)} 后锁定此配置页面。"
+          },
+          color = SignalKit.muted,
+          fontFamily = SignalKit.sans,
+          fontSize = 11.sp,
+          lineHeight = 15.sp,
+        )
+        Spacer(Modifier.height(10.dp))
+        val timeoutRows = BusinessAuthState.LOCK_TIMEOUT_PRESETS_SECONDS.chunked(3)
+        Column(
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+          modifier = Modifier.selectableGroup(),
+        ) {
+          for (rowPresets in timeoutRows) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              for (seconds in rowPresets) {
+                AuthChip(
+                  label = BusinessLockPolicy.formatLockTimeoutShortLabel(seconds),
+                  selected = lockTimeoutSeconds == seconds,
+                  modifier = Modifier.weight(1f),
+                ) {
+                  lockTimeoutSeconds = seconds
+                }
+              }
+            }
+          }
+        }
+        if (lockTimeoutSeconds !in BusinessAuthState.LOCK_TIMEOUT_PRESETS_SECONDS) {
+          Spacer(Modifier.height(6.dp))
+          Text(
+            "当前自定义值：${BusinessLockPolicy.formatLockTimeoutShortLabel(lockTimeoutSeconds)}（点击上方档位可切换）",
+            color = SignalKit.accent,
+            fontFamily = SignalKit.sans,
+            fontSize = 10.5.sp,
+          )
+        }
+        Spacer(Modifier.height(8.dp))
+        ToggleRow(
+          title = "冷启动复用有效会话",
+          subtitle =
+            when {
+              isImmediateLock ->
+                "「立即」锁定模式下已自动关闭冷启动会话复用，每次返回或重启均需验证身份。"
+              allowColdStartSessionResume ->
+                "进程被系统回收或重启后，探活确认服务端会话仍有效且未超时时直接恢复页面，免重复按指纹。"
+              else ->
+                "仅在本次运行保持登录；App 冷启动或进程被系统回收后必须重新进行生物识别验证。"
+            },
+          checked = allowColdStartSessionResume && !isImmediateLock,
+          onChange = { checked ->
+            if (!isImmediateLock) {
+              allowColdStartSessionResume = checked
+            }
+          },
+        )
+        if (!isNew && onClearWebData != null) {
+          KeepAliveRow(
+            title = "清除此配置网页数据",
+            subtitle = "清空该配置独立的 Cookie、本地存储、缓存与历史记录，不影响 SSH 隧道和其他配置。",
+            action = "清除",
+            onAction = { confirmClearWebData = true },
+            actionDescription = "清除当前配置的本地网页数据",
+          )
+        }
+        Spacer(Modifier.height(4.dp))
+
         Section("全局安全与快捷方式")
         KeepAliveRow(
           title = "共享设备登录密钥与安全设置",
-          subtitle = "管理共享 ECDSA 签名公钥、配置加密导入导出、后台锁定时长及后台保活权限。",
+          subtitle = "管理共享 ECDSA 签名公钥、配置加密导入导出及后台保活权限。",
           action = "管理",
           onAction = onOpenGlobalSecurity,
           actionDescription = "打开全局安全与密钥设置",
@@ -445,6 +573,10 @@ fun ProfileEditorScreen(
                       remotePort = parsePort(remotePort) ?: draft.remotePort,
                       remoteHost = remoteHost.trim(),
                     ),
+                  lockTimeoutSeconds = lockTimeoutSeconds,
+                  autoConnectOnColdStart = autoConnectOnColdStart,
+                  allowColdStartSessionResume = allowColdStartSessionResume,
+                  startPath = normalizedStartPath ?: BusinessStartPath.DEFAULT,
                 )
               onPinShortcut(previewProfile)
             },
@@ -480,6 +612,10 @@ fun ProfileEditorScreen(
                     remoteHost = remoteHost.trim(),
                     demoMode = false,
                   ),
+                lockTimeoutSeconds = lockTimeoutSeconds,
+                autoConnectOnColdStart = autoConnectOnColdStart,
+                allowColdStartSessionResume = allowColdStartSessionResume,
+                startPath = normalizedStartPath ?: BusinessStartPath.DEFAULT,
               )
             when (val res = onSave(updated)) {
               is SaveProfileResult.Saved -> onClose()
@@ -503,6 +639,58 @@ fun ProfileEditorScreen(
         }
         Spacer(Modifier.height(26.dp))
       }
+    }
+
+    if (confirmClearWebData && onClearWebData != null) {
+      AlertDialog(
+        onDismissRequest = { confirmClearWebData = false },
+        shape = RoundedCornerShape(2.dp),
+        containerColor = SignalKit.field,
+        titleContentColor = SignalKit.paper,
+        textContentColor = SignalKit.body,
+        title = {
+          Text(
+            "清除「${profile.displayName}」的网页数据？",
+            fontFamily = SignalKit.sans,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 20.sp,
+            color = SignalKit.paper,
+          )
+        },
+        text = {
+          Text(
+            "将清空此配置独立的 Cookie、WebStorage、HTTP 缓存和历史记录，下次打开页面需重新通过生物识别登录。不会断开 SSH 隧道或影响其他配置。",
+            fontFamily = SignalKit.sans,
+            fontSize = 13.5.sp,
+            lineHeight = 19.sp,
+            color = SignalKit.body,
+          )
+        },
+        confirmButton = {
+          Button(
+            onClick = {
+              confirmClearWebData = false
+              onClearWebData()
+            },
+            shape = RoundedCornerShape(0.dp),
+            colors =
+              ButtonDefaults.buttonColors(
+                containerColor = SignalKit.amber,
+                contentColor = SignalKit.onPaper,
+              ),
+          ) {
+            Text("清除", fontFamily = SignalKit.sans, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+          }
+        },
+        dismissButton = {
+          TextButton(
+            onClick = { confirmClearWebData = false },
+            colors = ButtonDefaults.textButtonColors(contentColor = SignalKit.muted),
+          ) {
+            Text("取消", fontFamily = SignalKit.sans, fontSize = 12.sp)
+          }
+        },
+      )
     }
 
     if (confirmDelete && onDelete != null) {
@@ -565,11 +753,10 @@ fun ProfileEditorScreen(
 @Composable
 fun GlobalSecurityScreen(
   deviceKeyInfo: DeviceAuthKeyInfo?,
-  lockTimeoutSeconds: Int,
   invalidateOnBiometricEnrollment: Boolean,
   onGenerateDeviceKey: () -> Unit,
   onCopyDevicePublicKey: () -> Unit,
-  onUpdateSecuritySettings: (lockTimeoutSeconds: Int, invalidateOnBiometricEnrollment: Boolean) -> Unit,
+  onUpdateSecuritySettings: (invalidateOnBiometricEnrollment: Boolean) -> Unit,
   onExportBackup: () -> Unit = {},
   onImportBackup: () -> Unit = {},
   onStartDebugAuthTest: (() -> Unit)? = null,
@@ -577,7 +764,6 @@ fun GlobalSecurityScreen(
   modifier: Modifier = Modifier,
 ) {
   var confirmRegenerateKey by remember { mutableStateOf(false) }
-  var draftLockTimeout by remember(lockTimeoutSeconds) { mutableIntStateOf(lockTimeoutSeconds) }
   var draftInvalidateOnEnroll by remember(invalidateOnBiometricEnrollment) {
     mutableStateOf(invalidateOnBiometricEnrollment)
   }
@@ -614,7 +800,7 @@ fun GlobalSecurityScreen(
               letterSpacing = (-0.8).sp,
             )
             Text(
-              "所有配置共用此设备的生物识别签名密钥与锁定策略",
+              "所有配置共用此设备的生物识别签名密钥、配置备份与后台权限",
               color = SignalKit.muted,
               fontFamily = SignalKit.sans,
               fontSize = 12.sp,
@@ -698,14 +884,6 @@ fun GlobalSecurityScreen(
           )
         }
 
-        StepperRow(
-          title = "后台锁定时间（秒）",
-          subtitle = "整个应用在后台停留超过此时间后，所有已打开页面都会锁定并需按需重新验证。",
-          value = draftLockTimeout,
-          range = 30..600,
-          step = 30,
-          onChange = { draftLockTimeout = it },
-        )
         ToggleRow(
           title = "新增生物识别信息时使密钥失效",
           subtitle = "仅对之后生成的密钥生效。录入新指纹或人脸后，需重新生成密钥并更新服务端配置。",
@@ -726,7 +904,7 @@ fun GlobalSecurityScreen(
         Section("配置备份与恢复")
         KeepAliveRow(
           title = "导出加密备份",
-          subtitle = "使用自定义密码（AES-256-GCM）打包导出所有配置、SSH 凭据、已信任主机指纹与全局锁定设置。",
+          subtitle = "使用自定义密码（AES-256-GCM）打包导出所有配置、SSH 凭据、已信任主机指纹与安全设置。",
           action = "导出",
           onAction = onExportBackup,
           actionDescription = "导出加密配置备份文件",
@@ -765,7 +943,7 @@ fun GlobalSecurityScreen(
         Spacer(Modifier.height(26.dp))
         Button(
           onClick = {
-            onUpdateSecuritySettings(draftLockTimeout, draftInvalidateOnEnroll)
+            onUpdateSecuritySettings(draftInvalidateOnEnroll)
             onClose()
           },
           modifier = Modifier.fillMaxWidth().height(54.dp),
@@ -775,7 +953,7 @@ fun GlobalSecurityScreen(
           Text("保存并关闭", fontFamily = SignalKit.sans, fontWeight = FontWeight.W600, fontSize = 15.sp)
         }
         Text(
-          "Hatch 0.4.0 · 多配置 SSH 凭据与共享业务签名密钥均由 Android Keystore 保护。",
+          "Hatch ${BuildConfig.VERSION_NAME} · 多配置 SSH 凭据与共享业务签名密钥均由 Android Keystore 保护。",
           color = SignalKit.muted,
           fontFamily = SignalKit.sans,
           fontSize = 10.5.sp,
@@ -813,7 +991,7 @@ fun GlobalSecurityScreen(
           Button(
             onClick = {
               confirmRegenerateKey = false
-              onUpdateSecuritySettings(draftLockTimeout, draftInvalidateOnEnroll)
+              onUpdateSecuritySettings(draftInvalidateOnEnroll)
               onGenerateDeviceKey()
             },
             shape = RoundedCornerShape(0.dp),

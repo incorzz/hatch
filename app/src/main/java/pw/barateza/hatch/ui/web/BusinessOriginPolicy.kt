@@ -2,6 +2,7 @@ package pw.barateza.hatch.ui.web
 
 import android.net.Uri
 import java.util.Locale
+import pw.barateza.hatch.model.BusinessStartPath
 
 /** Decision for a top-level navigation request inside the in-app fullscreen business WebView. */
 enum class NavigationDecision {
@@ -27,9 +28,11 @@ data class BusinessOriginPolicy(
   val scheme: String,
   val host: String,
   val port: Int,
+  val startPath: String = BusinessStartPath.DEFAULT,
 ) {
   val originUrl: String = "$scheme://$host:$port"
-  val homeUrl: String = "$originUrl/"
+  val normalizedStartPath: String = BusinessStartPath.sanitize(startPath)
+  val homeUrl: String = "$originUrl$normalizedStartPath"
 
   fun isAllowedOrigin(requestScheme: String?, requestHost: String?, requestPort: Int): Boolean {
     if (requestScheme == null || requestHost == null) return false
@@ -49,6 +52,13 @@ data class BusinessOriginPolicy(
     val normalized = path?.trim()?.trimEnd('/')?.lowercase(Locale.ROOT) ?: return false
     return normalized == "/auth/login" || normalized == "/auth/logged-out"
   }
+
+  fun isLoggedOutPath(path: String?): Boolean {
+    val normalized = path?.trim()?.trimEnd('/')?.lowercase(Locale.ROOT) ?: return false
+    return normalized == "/auth/logged-out"
+  }
+
+  fun isLoggedOutPath(uri: Uri?): Boolean = isLoggedOutPath(uri?.path)
 
   fun classifyNavigation(
     requestScheme: String?,
@@ -86,10 +96,18 @@ data class BusinessOriginPolicy(
     private val LOOPBACK_ORIGIN = Regex("^http://127\\.0\\.0\\.1:(\\d{1,5})(?:/.*)?$", RegexOption.IGNORE_CASE)
 
     /** Parses a bound tunnel local URL (`http://127.0.0.1:<port>`). Returns null for anything else. */
-    fun fromBoundLocalUrl(boundLocalUrl: String): BusinessOriginPolicy? {
+    fun fromBoundLocalUrl(
+      boundLocalUrl: String,
+      startPath: String = BusinessStartPath.DEFAULT,
+    ): BusinessOriginPolicy? {
       val match = LOOPBACK_ORIGIN.matchEntire(boundLocalUrl.trim()) ?: return null
       val port = match.groupValues[1].toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-      return BusinessOriginPolicy(scheme = "http", host = "127.0.0.1", port = port)
+      return BusinessOriginPolicy(
+        scheme = "http",
+        host = "127.0.0.1",
+        port = port,
+        startPath = BusinessStartPath.sanitize(startPath),
+      )
     }
   }
 }

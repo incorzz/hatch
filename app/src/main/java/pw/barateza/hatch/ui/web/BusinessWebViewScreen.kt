@@ -82,7 +82,7 @@ fun BusinessWebViewScreen(
   onRetryTunnel: () -> Unit,
   onDisconnect: () -> Unit,
   onLogout: () -> Unit,
-  onSessionExpired: () -> Unit,
+  onSessionExpired: (userLoggedOut: Boolean) -> Unit,
   modifier: Modifier = Modifier,
   lockedToSingleProfile: Boolean = false,
   activeCount: Int = 1,
@@ -95,20 +95,20 @@ fun BusinessWebViewScreen(
   val latestOnSessionExpired by rememberUpdatedState(onSessionExpired)
 
   var menuOpen by remember { mutableStateOf(false) }
-  var recreateGeneration by remember(profileId, policy.originUrl, sessionEpoch) { mutableIntStateOf(0) }
-  var reclaimGeneration by remember(profileId, policy.originUrl, sessionEpoch) { mutableIntStateOf(0) }
-  var sawInterruption by remember(profileId, policy.originUrl, sessionEpoch) { mutableStateOf(false) }
-  var restoredBanner by remember(profileId, policy.originUrl, sessionEpoch) { mutableStateOf(false) }
+  var recreateGeneration by remember(profileId, policy.originUrl, policy.homeUrl, sessionEpoch) { mutableIntStateOf(0) }
+  var reclaimGeneration by remember(profileId, policy.originUrl, policy.homeUrl, sessionEpoch) { mutableIntStateOf(0) }
+  var sawInterruption by remember(profileId, policy.originUrl, policy.homeUrl, sessionEpoch) { mutableStateOf(false) }
+  var restoredBanner by remember(profileId, policy.originUrl, policy.homeUrl, sessionEpoch) { mutableStateOf(false) }
 
   val managed =
-    remember(profileId, policy.originUrl, sessionEpoch, recreateGeneration, reclaimGeneration) {
+    remember(profileId, policy.originUrl, policy.homeUrl, sessionEpoch, recreateGeneration, reclaimGeneration) {
       webViewPool.acquireOrCreate(
         activity = activity,
         hostToken = hostToken,
         profileId = profileId,
         policy = policy,
         sessionEpoch = sessionEpoch,
-        onSessionExpired = { latestOnSessionExpired() },
+        onSessionExpired = { userLoggedOut -> latestOnSessionExpired(userLoggedOut) },
         forceRecreate = recreateGeneration > 0,
       )
     }

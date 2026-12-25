@@ -1,13 +1,16 @@
 package pw.barateza.hatch.auth
 
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import pw.barateza.hatch.engine.awaitCall
+import pw.barateza.hatch.model.BusinessStartPath
 
 /**
  * OkHttp implementation of [BusinessAuthClient] talking strictly to the currently bound loopback
@@ -75,6 +78,86 @@ class HttpBusinessAuthClient(
     }
   }
 
+  override suspend fun probeSession(
+    originUrl: String,
+    cookieHeader: String,
+    startPath: String,
+  ): SessionProbeResult {
+    val trimmedCookie = cookieHeader.trim()
+    if (trimmedCookie.isEmpty()) return SessionProbeResult.Expired(httpStatus = 401)
+    val base =
+      runCatching { validatedLoopbackBase(originUrl) }.getOrElse { e ->
+        return SessionProbeResult.Error(e.message ?: "认证服务 URL 无效")
+      }
+    val baseUrl = base.toHttpUrlOrNull() ?: return SessionProbeResult.Error("认证服务 URL 无效")
+    val probeClient =
+      client.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .connectTimeout(PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .readTimeout(PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .writeTimeout(PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .build()
+
+    val collectedCookies = mutableListOf<String>()
+    val initialPath = BusinessStartPath.httpRequestTarget(startPath)
+    var currentUrl = "$base$initialPath"
+
+    try {
+      repeat(MAX_PROBE_REDIRECTS + 1) { hop ->
+        val request =
+          Request.Builder()
+            .url(currentUrl)
+            .get()
+            .header("Cookie", trimmedCookie)
+            .header("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
+            .header("Cache-Control", "no-cache")
+            .build()
+
+        val nextUrl =
+          probeClient.awaitCall(request).use { response ->
+            response.headers("Set-Cookie").filter { it.isNotBlank() }.forEach(collectedCookies::add)
+            val code = response.code
+            when {
+              code in 200..299 -> return SessionProbeResult.Valid(collectedCookies.toList())
+              code == 401 || code == 403 -> return SessionProbeResult.Expired(code)
+              code in REDIRECT_STATUS_CODES -> {
+                val location = response.header("Location")?.trim()
+                if (location.isNullOrEmpty()) {
+                  return SessionProbeResult.Error("服务器返回了空的重定向地址（HTTP $code）")
+                }
+                val resolved =
+                  response.request.url.resolve(location)
+                    ?: return SessionProbeResult.Error("服务器返回了无效的重定向地址（HTTP $code）")
+                val sameOrigin =
+                  resolved.scheme == "http" &&
+                    resolved.host == "127.0.0.1" &&
+                    resolved.port == baseUrl.port
+                if (!sameOrigin) {
+                  return SessionProbeResult.Expired(code)
+                }
+                val normalizedPath = resolved.encodedPath.trimEnd('/').lowercase(Locale.ROOT)
+                if (normalizedPath == "/auth/login" || normalizedPath == "/auth/logged-out") {
+                  return SessionProbeResult.Expired(code)
+                }
+                if (hop >= MAX_PROBE_REDIRECTS) {
+                  return SessionProbeResult.Error("会话探测重定向次数过多")
+                }
+                resolved.toString()
+              }
+              else -> return SessionProbeResult.Error("服务器返回 HTTP $code")
+            }
+          }
+        currentUrl = nextUrl
+      }
+      return SessionProbeResult.Error("会话探测重定向次数过多")
+    } catch (cancellation: CancellationException) {
+      throw cancellation
+    } catch (t: Throwable) {
+      return SessionProbeResult.Error(t.message ?: t::class.java.simpleName)
+    }
+  }
+
   override suspend fun logout(originUrl: String, cookieHeader: String?): Boolean {
     val base = runCatching { validatedLoopbackBase(originUrl) }.getOrNull() ?: return false
     val builder =
@@ -97,7 +180,10 @@ class HttpBusinessAuthClient(
   companion object {
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private const val AUTH_TIMEOUT_MS = 10_000L
+    private const val PROBE_TIMEOUT_MS = 5_000L
     private const val LOGOUT_TIMEOUT_MS = 3_000L
+    private const val MAX_PROBE_REDIRECTS = 3
+    private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
 
     private fun defaultClient(): OkHttpClient =
       OkHttpClient.Builder()

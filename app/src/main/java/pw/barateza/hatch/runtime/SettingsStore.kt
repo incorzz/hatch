@@ -89,19 +89,6 @@ class SettingsStore(context: Context) {
       }.getOrDefault(Variant.TACTILE)
     set(value) = profilePrefs.edit { putString("variant", value.name) }
 
-  /** Seconds in background before Hatch covers business content and requires fresh biometrics. */
-  var lockTimeoutSeconds: Int
-    get() {
-      val stored =
-        if (profilePrefs.contains("lockTimeoutSeconds")) {
-          profilePrefs.getInt("lockTimeoutSeconds", 120)
-        } else {
-          legacyPrefs.getInt("lockTimeoutSeconds", 120)
-        }
-      return stored.coerceIn(30, 1800)
-    }
-    set(value) = profilePrefs.edit { putInt("lockTimeoutSeconds", value.coerceIn(30, 1800)) }
-
   /** Whether enrolling new Android biometrics automatically invalidates the Keystore login key. */
   var invalidateOnBiometricEnrollment: Boolean
     get() =

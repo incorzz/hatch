@@ -1,5 +1,7 @@
 package pw.barateza.hatch.model
 
+import java.util.Locale
+
 /**
  * Prototype state model for the Hatch tunnel.
  *
@@ -176,12 +178,65 @@ data class TunnelConfig(
   private fun redact(secret: String): String = if (secret.isEmpty()) "<empty>" else "<redacted>"
 }
 
+/**
+ * Validation & normalization for a per-profile same-origin relative business entry path.
+ *
+ * Prevents open redirects, scheme injection, or auth-redirect loops when constructing the initial
+ * WebView URL (`http://127.0.0.1:<port><startPath>`) and cold-start session probe URL.
+ */
+object BusinessStartPath {
+  const val DEFAULT: String = "/"
+  const val MAX_LENGTH: Int = 512
+
+  fun normalizeOrNull(raw: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return DEFAULT
+    if (trimmed.length > MAX_LENGTH) return null
+    if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) return null
+    if ('\\' in trimmed) return null
+    if (trimmed.contains("://") || trimmed.startsWith("//")) return null
+
+    // Reject scheme-like prefixes such as `javascript:...` or `data:...` before `/`, `?`, or `#`.
+    val prefixBeforeDelim = trimmed.substringBefore('/').substringBefore('?').substringBefore('#')
+    if (':' in prefixBeforeDelim) return null
+
+    val withLeadingSlash = if (trimmed.startsWith('/')) trimmed else "/$trimmed"
+    if (withLeadingSlash.startsWith("//")) return null
+
+    val pathOnly =
+      withLeadingSlash.substringBefore('?').substringBefore('#').trimEnd('/').lowercase(Locale.ROOT)
+    if (pathOnly == "/auth/login" || pathOnly == "/auth/logged-out") return null
+
+    return withLeadingSlash
+  }
+
+  /** Defensive sanitizer for persisted or imported values; falls back to `/` on invalid input. */
+  fun sanitize(raw: String?): String = raw?.let(::normalizeOrNull) ?: DEFAULT
+
+  /** Strips client-only `#fragment` before issuing an HTTP request target to the backend. */
+  fun httpRequestTarget(raw: String?): String =
+    sanitize(raw).substringBefore('#').ifEmpty { DEFAULT }
+}
+
 /** A named Hatch SSH tunnel and workspace configuration persisted independently per profile. */
 data class TunnelProfile(
   val id: String,
   val name: String = "",
   val config: TunnelConfig = TunnelConfig(),
   val userDisconnected: Boolean = true,
+  /**
+   * Per-profile background auto-lock timeout in seconds.
+   * - `0` disables local background auto-lock (follows backend session lifetime).
+   * - `-1` locks immediately whenever the app returns from background.
+   * - Positive values lock after `N` seconds in background.
+   */
+  val lockTimeoutSeconds: Int = DEFAULT_LOCK_TIMEOUT_SECONDS,
+  /** Whether MainActivity cold start should automatically reconnect this profile when not manually disconnected. */
+  val autoConnectOnColdStart: Boolean = true,
+  /** Whether a persisted WebView session may be probed and resumed after process recreation / cold start. */
+  val allowColdStartSessionResume: Boolean = true,
+  /** Same-origin relative path opened in the business WebView (e.g. `/` or `/dashboard`). */
+  val startPath: String = BusinessStartPath.DEFAULT,
 ) {
   val displayName: String
     get() =
@@ -190,5 +245,12 @@ data class TunnelProfile(
         ?: "未命名配置"
 
   override fun toString(): String =
-    "TunnelProfile(id=$id, name=$name, userDisconnected=$userDisconnected, config=$config)"
+    "TunnelProfile(id=$id, name=$name, userDisconnected=$userDisconnected, " +
+      "lockTimeoutSeconds=$lockTimeoutSeconds, autoConnectOnColdStart=$autoConnectOnColdStart, " +
+      "allowColdStartSessionResume=$allowColdStartSessionResume, startPath=$startPath, config=$config)"
+
+  companion object {
+    const val LOCK_TIMEOUT_IMMEDIATE_SECONDS: Int = -1
+    const val DEFAULT_LOCK_TIMEOUT_SECONDS: Int = 0
+  }
 }

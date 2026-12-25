@@ -16,7 +16,10 @@ import javax.crypto.spec.SecretKeySpec
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import pw.barateza.hatch.auth.BusinessAuthState
+import pw.barateza.hatch.auth.BusinessLockPolicy
 import pw.barateza.hatch.engine.HostKeyFingerprint
+import pw.barateza.hatch.model.BusinessStartPath
 import pw.barateza.hatch.model.HostEndpoint
 import pw.barateza.hatch.model.SshAuthMode
 import pw.barateza.hatch.model.TunnelConfig
@@ -52,7 +55,7 @@ data class BackupEnvelopeInfo(
 
 @Serializable
 data class BackupGlobalSettings(
-  val lockTimeoutSeconds: Int = 120,
+  val lockTimeoutSeconds: Int = BusinessAuthState.DEFAULT_LOCK_TIMEOUT_SECONDS,
   val invalidateOnBiometricEnrollment: Boolean = true,
 )
 
@@ -84,6 +87,10 @@ data class BackupProfileRecord(
   val jitter: Float = 0.30f,
   val keepAliveSeconds: Int = 15,
   val adaptive: Boolean = true,
+  val lockTimeoutSeconds: Int? = null,
+  val autoConnectOnColdStart: Boolean = true,
+  val allowColdStartSessionResume: Boolean = true,
+  val startPath: String = BusinessStartPath.DEFAULT,
 ) {
   override fun toString(): String =
     "BackupProfileRecord(" +
@@ -93,7 +100,9 @@ data class BackupProfileRecord(
       "keyPassphrase=${redact(keyPassphrase)}, password=${redact(password)}, " +
       "harnessUrl=${redact(harnessUrl)}, maxRetries=$maxRetries, " +
       "baseDelayMs=$baseDelayMs, maxDelayMs=$maxDelayMs, jitter=$jitter, " +
-      "keepAliveSeconds=$keepAliveSeconds, adaptive=$adaptive)"
+      "keepAliveSeconds=$keepAliveSeconds, adaptive=$adaptive, " +
+      "lockTimeoutSeconds=$lockTimeoutSeconds, autoConnectOnColdStart=$autoConnectOnColdStart, " +
+      "allowColdStartSessionResume=$allowColdStartSessionResume, startPath=$startPath)"
 
   private fun redact(secret: String): String = if (secret.isEmpty()) "<empty>" else "<redacted>"
 
@@ -119,6 +128,10 @@ data class BackupProfileRecord(
         jitter = profile.config.jitter,
         keepAliveSeconds = profile.config.keepAliveSeconds,
         adaptive = profile.config.adaptive,
+        lockTimeoutSeconds = BusinessLockPolicy.normalizeLockTimeoutSeconds(profile.lockTimeoutSeconds),
+        autoConnectOnColdStart = profile.autoConnectOnColdStart,
+        allowColdStartSessionResume = profile.allowColdStartSessionResume,
+        startPath = BusinessStartPath.sanitize(profile.startPath),
       )
   }
 }
@@ -190,6 +203,7 @@ data class BackupImportPlan(
             originalLocalPort = entry.originalLocalPort,
             assignedLocalPort = entry.profile.config.localPort,
             authMode = entry.profile.config.authMode,
+            lockTimeoutSeconds = entry.profile.lockTimeoutSeconds,
           )
         },
       hostKeyApplyCount = hostKeysToApply.size,
@@ -208,6 +222,7 @@ data class BackupImportPreviewItem(
   val originalLocalPort: Int,
   val assignedLocalPort: Int,
   val authMode: SshAuthMode,
+  val lockTimeoutSeconds: Int = BusinessAuthState.DEFAULT_LOCK_TIMEOUT_SECONDS,
 ) {
   val portReassigned: Boolean get() = assignedLocalPort != originalLocalPort
 }
@@ -486,6 +501,12 @@ object ConfigBackupCrypto {
           "备份中存在无效的 SSH 主机地址。",
         )
       }
+      if (BusinessStartPath.normalizeOrNull(record.startPath) == null) {
+        throw BackupFormatException(
+          BackupErrorKind.INVALID_PAYLOAD,
+          "备份中存在无效的业务起始路径。",
+        )
+      }
     }
     for (hostKey in payload.hostKeys) {
       if (hostKey.port !in ProfilePortPolicy.MIN_PORT..ProfilePortPolicy.MAX_PORT ||
@@ -566,7 +587,8 @@ object ConfigBackupPlanner {
       hostKeys = sortedHostKeys,
       globalSettings =
         BackupGlobalSettings(
-          lockTimeoutSeconds = globalSettings.lockTimeoutSeconds.coerceIn(30, 1800),
+          lockTimeoutSeconds =
+            BusinessLockPolicy.normalizeLockTimeoutSeconds(globalSettings.lockTimeoutSeconds),
           invalidateOnBiometricEnrollment = globalSettings.invalidateOnBiometricEnrollment,
         ),
     )
@@ -618,6 +640,10 @@ object ConfigBackupPlanner {
 
       val authMode =
         runCatching { SshAuthMode.valueOf(record.authMode) }.getOrDefault(SshAuthMode.KEY)
+      val resolvedLockTimeout =
+        BusinessLockPolicy.normalizeLockTimeoutSeconds(
+          record.lockTimeoutSeconds ?: payload.globalSettings.lockTimeoutSeconds,
+        )
       val profile =
         TunnelProfile(
           id = assignedId,
@@ -644,6 +670,10 @@ object ConfigBackupPlanner {
               demoMode = false,
             ),
           userDisconnected = true,
+          lockTimeoutSeconds = resolvedLockTimeout,
+          autoConnectOnColdStart = record.autoConnectOnColdStart,
+          allowColdStartSessionResume = record.allowColdStartSessionResume,
+          startPath = BusinessStartPath.sanitize(record.startPath),
         )
       entries.add(PlannedProfileImport(profile = profile, originalLocalPort = record.localPort))
     }
@@ -691,7 +721,8 @@ object ConfigBackupPlanner {
 
     val sanitizedGlobal =
       BackupGlobalSettings(
-        lockTimeoutSeconds = payload.globalSettings.lockTimeoutSeconds.coerceIn(30, 1800),
+        lockTimeoutSeconds =
+          BusinessLockPolicy.normalizeLockTimeoutSeconds(payload.globalSettings.lockTimeoutSeconds),
         invalidateOnBiometricEnrollment = payload.globalSettings.invalidateOnBiometricEnrollment,
       )
     val willApplyGlobalSettings = mode == BackupImportMode.REPLACE || existingProfiles.isEmpty()

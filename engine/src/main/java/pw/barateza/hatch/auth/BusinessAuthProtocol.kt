@@ -1,6 +1,7 @@
 package pw.barateza.hatch.auth
 
 import java.util.Base64
+import pw.barateza.hatch.model.BusinessStartPath
 
 /**
  * Domain separation prefixes for device ECDSA signatures. Keeping login and future sensitive
@@ -25,6 +26,18 @@ sealed interface AuthVerifyResult {
   data class Rejected(val httpStatus: Int, val message: String) : AuthVerifyResult
 }
 
+/** Outcome of probing whether a persisted loopback session cookie is still accepted by the backend. */
+sealed interface SessionProbeResult {
+  /** Backend accepted the session cookie (`2xx` on `/` or same-origin non-auth redirect target). */
+  data class Valid(val setCookieHeaders: List<String> = emptyList()) : SessionProbeResult
+
+  /** Backend rejected the session (`401`/`403`) or redirected to `/auth/login`, `/auth/logged-out`, or off-origin. */
+  data class Expired(val httpStatus: Int) : SessionProbeResult
+
+  /** Backend was unreachable or returned an unexpected status during the probe. */
+  data class Error(val message: String) : SessionProbeResult
+}
+
 /** Contract between the Android client and the business backend auth endpoints over the tunnel. */
 interface BusinessAuthClient {
   suspend fun requestChallenge(originUrl: String, keyId: String): AuthChallenge
@@ -35,6 +48,16 @@ interface BusinessAuthClient {
     challengeId: String,
     signatureBase64Url: String,
   ): AuthVerifyResult
+
+  /**
+   * Probes whether [cookieHeader] is still accepted by [originUrl] at [startPath] before mounting
+   * the business WebView on cold start or process restoration.
+   */
+  suspend fun probeSession(
+    originUrl: String,
+    cookieHeader: String,
+    startPath: String = BusinessStartPath.DEFAULT,
+  ): SessionProbeResult
 
   /** Best-effort session logout; returns true on 2xx and false on network/server failure. */
   suspend fun logout(originUrl: String, cookieHeader: String?): Boolean

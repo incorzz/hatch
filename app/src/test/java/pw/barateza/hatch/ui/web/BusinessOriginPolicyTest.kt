@@ -16,6 +16,14 @@ class BusinessOriginPolicyTest {
     assertEquals("http://127.0.0.1:18080", policy!!.originUrl)
     assertEquals("http://127.0.0.1:18080/", policy.homeUrl)
 
+    val customPath = BusinessOriginPolicy.fromBoundLocalUrl("http://127.0.0.1:18080", "/dashboard?tab=1")
+    assertNotNull(customPath)
+    assertEquals("http://127.0.0.1:18080/dashboard?tab=1", customPath!!.homeUrl)
+
+    val sanitizedEscape = BusinessOriginPolicy.fromBoundLocalUrl("http://127.0.0.1:18080", "https://evil.example.com/")
+    assertNotNull(sanitizedEscape)
+    assertEquals("http://127.0.0.1:18080/", sanitizedEscape!!.homeUrl)
+
     assertNull(BusinessOriginPolicy.fromBoundLocalUrl("http://127.0.0.1:0"))
     assertNull(BusinessOriginPolicy.fromBoundLocalUrl("http://127.0.0.1:70000"))
     assertNull(BusinessOriginPolicy.fromBoundLocalUrl("https://example.com"))
@@ -40,6 +48,9 @@ class BusinessOriginPolicyTest {
       NavigationDecision.AUTH_REQUIRED,
       policy.classifyNavigation("http", "127.0.0.1", 3080, "/auth/logged-out/"),
     )
+    assertTrue(policy.isLoggedOutPath("/auth/logged-out"))
+    assertTrue(policy.isLoggedOutPath("/auth/logged-out/"))
+    assertFalse(policy.isLoggedOutPath("/auth/login"))
 
     // Wrong port, scheme, or host must be blocked.
     assertEquals(

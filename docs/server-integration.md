@@ -223,6 +223,10 @@ Set-Cookie: hatch_session=<高熵随机Token>; Path=/; HttpOnly; SameSite=Lax; M
 | 用户点击网页内的“退出登录”按钮 | 调用 `POST /auth/logout` 后跳转 `window.location.href = '/auth/logged-out'` | 拦截 `/auth/logged-out`，清理本地会话并锁定 |
 
 > 服务端无需为 `/auth/login` 或 `/auth/logged-out` 提供完整登录表单页，只要触发了到这两个同源路径的顶级导航，原生端就会接管。
+>
+> **冷启动探活说明**：App 冷启动或后台进程被系统回收重建时，若该配置启用了冷启动会话复用、本地存在对应配置的有效 Cookie、硬件密钥未失效且满足该配置自身的后台锁定策略（各配置独立设置，支持「从不 / 立即 / 2 分钟~4 小时」，默认「从不」），客户端会在挂载 WebView 之前先通过原生 OkHttp 携带该 Cookie 向该配置的起始路径（默认 `GET /`，或用户指定的同源相对路径 `startPath`）发起一次不自动外跳的探活请求（最多跟随 3 次同源非认证路径重定向）：
+> - 返回 `2xx`：直接复用现有会话进入业务页，无需重复按指纹；
+> - 返回 `401` / `403` 或重定向至 `/auth/login`、`/auth/logged-out`：立即清理本地过期 Cookie，直接停留在锁定页并触发系统生物识别重登，不会闪现业务页面。
 
 ### 5.4 切网恢复事件（`hatch-reconnected`）与防重复提交
 - 手机切网或短时断网时，客户端**保留 WebView 页面不刷新**，并在顶部叠加原生重连提示条。
